@@ -1,5 +1,6 @@
 #pragma once
 #include "Base.hpp"
+#include <audiopolicy.h>
 #include <winstring.h>
 #include <shcore.h>
 // Only the WinRT calls used here are imported. Keep the app SDK-free at runtime.
@@ -123,11 +124,14 @@ bool lockImage(const wstring &path) {
 } // namespace rt
 struct Playing {
     wstring title, artist, source, sourceAumid, trackId, key;
-    bool hasTrackMeta = false, canSeek = false;
+    bool hasTrackMeta = false, canSeek = false, fallback = false;
     bool connected = false, playing = false, shuffle = false, changed = false;
     int repeat = 0;
     double position = 0, duration = 0;
     Ticks sample = 0;
+    DWORD fallbackPid = 0;
+    HWND fallbackHwnd = nullptr;
+    wstring fallbackExe;
     vector<BYTE> image;
     double elapsed() const {
         return clamp(position + (playing ? (now() - sample) * .001 : 0.), 0., duration);
@@ -341,12 +345,396 @@ bool seekTrack(const TrackSnapshot &track, double seconds) {
     return true;
 }
 
+namespace wasapi_media {
+
+inline wstring trimCopy(const wstring &s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] <= L' ' || s[a] == 0x200b || s[a] == 0xfeff)) ++a;
+    while (b > a && (s[b - 1] <= L' ' || s[b - 1] == 0x200b || s[b - 1] == 0xfeff)) --b;
+    return s.substr(a, b - a);
+}
+
+inline bool endsWithCi(const wstring &s, const wchar_t *suffix) {
+    size_t n = wcslen(suffix);
+    return s.size() >= n && _wcsicmp(s.c_str() + s.size() - n, suffix) == 0;
+}
+
+inline wstring friendlyExeName(const wstring &exeStem) {
+    if (exeStem.empty()) return L"Аудио Windows";
+    if (!_wcsicmp(exeStem.c_str(), L"aimp") || !_wcsicmp(exeStem.c_str(), L"aimp3") ||
+        !_wcsicmp(exeStem.c_str(), L"aimp4") || !_wcsicmp(exeStem.c_str(), L"aimp5"))
+        return L"AIMP";
+    if (!_wcsicmp(exeStem.c_str(), L"vlc")) return L"VLC";
+    if (!_wcsicmp(exeStem.c_str(), L"foobar2000")) return L"foobar2000";
+    if (!_wcsicmp(exeStem.c_str(), L"mpv")) return L"mpv";
+    if (!_wcsicmp(exeStem.c_str(), L"winamp")) return L"Winamp";
+    if (!_wcsicmp(exeStem.c_str(), L"musicbee")) return L"MusicBee";
+    if (!_wcsicmp(exeStem.c_str(), L"spotify")) return L"Spotify";
+    if (!_wcsicmp(exeStem.c_str(), L"chrome")) return L"Chrome";
+    if (!_wcsicmp(exeStem.c_str(), L"msedge")) return L"Edge";
+    if (!_wcsicmp(exeStem.c_str(), L"firefox")) return L"Firefox";
+    if (!_wcsicmp(exeStem.c_str(), L"browser")) return L"Яндекс Браузер";
+    if (!_wcsicmp(exeStem.c_str(), L"opera")) return L"Opera";
+    if (!_wcsicmp(exeStem.c_str(), L"discord")) return L"Discord";
+    if (!_wcsicmp(exeStem.c_str(), L"telegram")) return L"Telegram";
+    wstring out = exeStem;
+    if (!out.empty() && out[0] >= L'a' && out[0] <= L'z') out[0] = wchar_t(out[0] - L'a' + L'A');
+    return out;
+}
+
+inline bool isKnownPlayerExe(const wstring &exeStem) {
+    static const wchar_t *kPlayers[] = {
+        L"aimp", L"aimp3", L"aimp4", L"aimp5", L"foobar2000", L"vlc", L"mpv", L"winamp",
+        L"musicbee", L"potplayer", L"potplayermini", L"potplayermini64", L"mpc-hc", L"mpc-hc64",
+        L"mpc-be", L"mpc-be64", L"wmplayer", L"spotify", L"yandexmusic", L"deezer", L"tidal",
+        L"itunes", L"audacious", L"clementine", L"strawberry", L"dopamine", L"xmplay"
+    };
+    for (auto p : kPlayers)
+        if (!_wcsicmp(exeStem.c_str(), p)) return true;
+    wstring low = normalized(exeStem);
+    return low.find(L"player") != wstring::npos || low.find(L"music") != wstring::npos ||
+           low.find(L"audio") != wstring::npos || low.find(L"teto") != wstring::npos;
+}
+
+inline void parseWindowTrack(const wstring &rawTitle, const wstring &exeStem,
+                             wstring &outTitle, wstring &outArtist) {
+    wstring s = trimCopy(rawTitle);
+    // Strip leading play indicator glyphs
+    while (!s.empty() && (s[0] == L'▶' || s[0] == L'►' || s[0] == L'▷' || s[0] == L'♪' ||
+                          s[0] == L'♫' || s[0] == L'•' || s[0] == L' ')) {
+        s.erase(s.begin());
+    }
+    s = trimCopy(s);
+
+    // Strip common player / browser suffixes (repeat in case nested like "Song - YouTube - Google Chrome")
+    static const wchar_t *kSuffixes[] = {
+        L" - Google Chrome", L" - Microsoft Edge", L" - Microsoft\u200b Edge",
+        L" - Mozilla Firefox", L" - Opera", L" - Opera GX", L" - Brave", L" - Vivaldi",
+        L" - Яндекс Браузер", L" - Yandex", L" - YouTube", L" - Twitch", L" - SoundCloud",
+        L" - AIMP", L" — AIMP", L" - VLC media player", L" - Медиаплеер VLC",
+        L" - foobar2000", L" [foobar2000]", L" - MusicBee", L" - Winamp", L" - mpv",
+        L" - PotPlayer", L" - MPC-HC", L" - MPC-BE", L" - Media Player Classic",
+        L" [Paused]", L" (Paused)", L" [Пауза]", L" (Пауза)", L" - Playing"
+    };
+    for (int pass = 0; pass < 3; ++pass) {
+        bool stripped = false;
+        for (auto suf : kSuffixes) {
+            if (endsWithCi(s, suf)) {
+                s.resize(s.size() - wcslen(suf));
+                s = trimCopy(s);
+                stripped = true;
+            }
+        }
+        if (!stripped) break;
+    }
+
+    // Strip leading "AIMP - " or "AIMP: "
+    if (s.size() > 7 && _wcsnicmp(s.c_str(), L"AIMP - ", 7) == 0) s = trimCopy(s.substr(7));
+    else if (s.size() > 6 && _wcsnicmp(s.c_str(), L"AIMP: ", 6) == 0) s = trimCopy(s.substr(6));
+
+    // Strip audio/video file extension if raw filename is shown as title
+    static const wchar_t *kExts[] = {
+        L".mp3", L".flac", L".wav", L".ogg", L".opus", L".m4a", L".aac", L".wma", L".alac", L".mp4", L".mkv", L".webm"
+    };
+    for (auto ext : kExts) {
+        if (endsWithCi(s, ext) && s.size() > wcslen(ext) + 1) {
+            s.resize(s.size() - wcslen(ext));
+            s = trimCopy(s);
+            break;
+        }
+    }
+
+    wstring appName = friendlyExeName(exeStem);
+    if (s.empty() || !_wcsicmp(s.c_str(), exeStem.c_str()) || !_wcsicmp(s.c_str(), appName.c_str())) {
+        outTitle = appName;
+        outArtist = L"Аудиопоток Windows";
+        return;
+    }
+
+    // Split "Artist - Title" / "Artist — Title" / "Artist – Title"
+    static const wchar_t *kSeps[] = {L" — ", L" – ", L" - "};
+    for (auto sep : kSeps) {
+        auto pos = s.find(sep);
+        if (pos != wstring::npos && pos > 0) {
+            wstring left = trimCopy(s.substr(0, pos));
+            wstring right = trimCopy(s.substr(pos + wcslen(sep)));
+            if (!left.empty() && !right.empty()) {
+                outArtist = std::move(left);
+                outTitle = std::move(right);
+                return;
+            }
+        }
+    }
+    outTitle = std::move(s);
+    outArtist = appName;
+}
+
+struct WindowProbe {
+    DWORD pid = 0;
+    wstring exeStem;
+    HWND bestHwnd = nullptr;
+    wstring bestTitle;
+    int bestScore = -1;
+};
+
+inline BOOL CALLBACK enumPidWindows(HWND h, LPARAM lp) {
+    auto &probe = *reinterpret_cast<WindowProbe *>(lp);
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(h, &wpid);
+    if (wpid != probe.pid) return TRUE;
+    wchar_t cls[128]{};
+    GetClassNameW(h, cls, 128);
+    if (!_wcsicmp(cls, L"IME") || !_wcsicmp(cls, L"MSCTFIME UI") || !_wcsicmp(cls, L"Default IME") ||
+        !_wcsicmp(cls, L"GDI+ Hook Window Class") || !_wcsicmp(cls, L"tooltips_class32") ||
+        !_wcsicmp(cls, L"ComboLBox"))
+        return TRUE;
+    wchar_t buf[512]{};
+    int len = GetWindowTextW(h, buf, 512);
+    wstring title = len > 0 ? trimCopy(wstring(buf, len)) : wstring();
+    if (title.empty()) return TRUE;
+
+    int score = 10;
+    bool vis = IsWindowVisible(h) != FALSE;
+    if (vis) score += 100;
+    if (GetWindow(h, GW_OWNER) == nullptr) score += 25;
+    if (wcsstr(cls, L"AIMP") || wcsstr(cls, L"foobar") || wcsstr(cls, L"Winamp")) score += 260;
+    if (title.find(L" - ") != wstring::npos || title.find(L" — ") != wstring::npos ||
+        title.find(L" – ") != wstring::npos)
+        score += 180;
+    if (_wcsicmp(title.c_str(), probe.exeStem.c_str()) != 0 &&
+        _wcsicmp(title.c_str(), friendlyExeName(probe.exeStem).c_str()) != 0)
+        score += 90;
+    if (score > probe.bestScore) {
+        probe.bestScore = score;
+        probe.bestHwnd = h;
+        probe.bestTitle = std::move(title);
+    }
+    return TRUE;
+}
+
+struct IMinAudioMeterInformation : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetPeakValue(float *pfPeak) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetMeteringChannelCount(UINT *pnChannelCount) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetChannelsPeakValues(UINT32 u32ChannelCount, float *afPeakValues) = 0;
+    virtual HRESULT STDMETHODCALLTYPE QueryHardwareSupport(DWORD *pdwHardwareSupportMask) = 0;
+};
+static const IID kIidAudioMeterInfo = {
+    0xC02216F6, 0x8C67, 0x4B5B, {0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64}};
+
+struct AudioFallbackScanner {
+    Ref<IMMDeviceEnumerator> enumerator;
+    Ref<IMMDevice> device;
+    Ref<IAudioSessionManager2> mgr;
+    Ticks devCheckAt = 0;
+    DWORD lastPid = 0;
+    Ticks lastAudibleAt = 0;
+
+    void reset() {
+        mgr.clear();
+        device.clear();
+    }
+
+    bool ensureManager() {
+        Ticks n = now();
+        if (mgr && n < devCheckAt) return true;
+        devCheckAt = n + 3500;
+        if (!enumerator) {
+            CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                             __uuidof(IMMDeviceEnumerator), enumerator.out());
+        }
+        if (!enumerator) return false;
+        Ref<IMMDevice> d;
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, d.put()))) {
+            reset();
+            return false;
+        }
+        LPWSTR newId = nullptr, oldId = nullptr;
+        d->GetId(&newId);
+        if (device) device->GetId(&oldId);
+        bool same = newId && oldId && wcscmp(newId, oldId) == 0;
+        if (newId) CoTaskMemFree(newId);
+        if (oldId) CoTaskMemFree(oldId);
+        if (same && mgr) return true;
+        reset();
+        device = std::move(d);
+        if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, mgr.out()))) {
+            reset();
+            return false;
+        }
+        return true;
+    }
+
+    bool probe(Playing &out) {
+        if (!ensureManager()) return false;
+        Ref<IAudioSessionEnumerator> sessions;
+        int count = 0;
+        if (FAILED(mgr->GetSessionEnumerator(sessions.put())) || FAILED(sessions->GetCount(&count)) || count <= 0) {
+            reset();
+            return false;
+        }
+        DWORD selfPid = GetCurrentProcessId();
+        Ticks n = now();
+
+        struct Candidate {
+            DWORD pid = 0;
+            float peak = 0.f;
+            float score = -1e9f;
+            wstring exePath, exeStem, displayName;
+            bool audible = false;
+        };
+        Candidate best;
+        bool found = false;
+
+        for (int i = 0; i < count; ++i) {
+            Ref<IAudioSessionControl> base;
+            Ref<IAudioSessionControl2> ctrl;
+            AudioSessionState state{};
+            if (FAILED(sessions->GetSession(i, base.put())) ||
+                FAILED(base->QueryInterface(__uuidof(IAudioSessionControl2), ctrl.out())) ||
+                FAILED(ctrl->GetState(&state)))
+                continue;
+            if (state != AudioSessionStateActive || ctrl->IsSystemSoundsSession() == S_OK) continue;
+            DWORD pid = 0;
+            if (FAILED(ctrl->GetProcessId(&pid)) || !pid || pid == selfPid) continue;
+
+            BOOL muted = FALSE;
+            Ref<ISimpleAudioVolume> vol;
+            if (SUCCEEDED(ctrl->QueryInterface(__uuidof(ISimpleAudioVolume), vol.out()))) vol->GetMute(&muted);
+            if (muted) continue;
+
+            float peak = 0.f;
+            Ref<IMinAudioMeterInformation> meter;
+            if (SUCCEEDED(ctrl->QueryInterface(kIidAudioMeterInfo, meter.out())))
+                meter->GetPeakValue(&peak);
+
+            bool audible = peak > 0.0008f;
+            bool grace = (pid == lastPid && lastAudibleAt && n < lastAudibleAt + 3500);
+            if (!audible && !grace) continue;
+
+            wstring exePath, exeStem;
+            if (HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                wchar_t buf[2048]{};
+                DWORD sz = 2048;
+                if (QueryFullProcessImageNameW(hp, 0, buf, &sz) && sz > 0) {
+                    exePath.assign(buf, sz);
+                    exeStem = exePath;
+                    auto sl = exeStem.find_last_of(L"\\/");
+                    if (sl != wstring::npos) exeStem.erase(0, sl + 1);
+                    auto dt = exeStem.find_last_of(L'.');
+                    if (dt != wstring::npos) exeStem.resize(dt);
+                }
+                CloseHandle(hp);
+            }
+            if (exeStem.empty()) continue;
+
+            LPWSTR disp = nullptr;
+            wstring dispName;
+            if (SUCCEEDED(ctrl->GetDisplayName(&disp)) && disp) {
+                dispName = disp;
+                CoTaskMemFree(disp);
+                if (!dispName.empty() && dispName[0] == L'@') dispName.clear();
+            }
+
+            float sc = (audible ? 1000.f : 400.f) + min(peak, 1.f) * 500.f;
+            if (isKnownPlayerExe(exeStem)) sc += 250.f;
+            if (pid == lastPid) sc += 45.f; // hysteresis to avoid rapid ping-pong
+
+            if (!found || sc > best.score) {
+                found = true;
+                best = {pid, peak, sc, std::move(exePath), std::move(exeStem), std::move(dispName), audible};
+            }
+        }
+        if (!found) return false;
+        if (best.audible) {
+            lastPid = best.pid;
+            lastAudibleAt = n;
+        }
+
+        WindowProbe wp;
+        wp.pid = best.pid;
+        wp.exeStem = best.exeStem;
+        EnumWindows(enumPidWindows, reinterpret_cast<LPARAM>(&wp));
+
+        wstring rawTitle = !wp.bestTitle.empty() ? wp.bestTitle : best.displayName;
+        wstring parsedTitle, parsedArtist;
+        parseWindowTrack(rawTitle, best.exeStem, parsedTitle, parsedArtist);
+
+        out.connected = true;
+        out.playing = true;
+        out.fallback = true;
+        out.canSeek = false;
+        out.fallbackPid = best.pid;
+        out.fallbackHwnd = wp.bestHwnd;
+        out.fallbackExe = best.exePath;
+        wstring srcName = friendlyExeName(best.exeStem);
+        trackMetadata(out, L"wasapi:" + best.exeStem, parsedTitle, parsedArtist);
+        out.source = srcName;
+        out.sample = n;
+        return true;
+    }
+};
+
+inline bool sendFallbackControl(int cmd, HWND targetHwnd) {
+    UINT appCmd = 0;
+    WORD vk = 0;
+    if (cmd == 20) {
+        appCmd = APPCOMMAND_MEDIA_PLAY_PAUSE;
+        vk = VK_MEDIA_PLAY_PAUSE;
+    } else if (cmd == 16) {
+        appCmd = APPCOMMAND_MEDIA_NEXTTRACK;
+        vk = VK_MEDIA_NEXT_TRACK;
+    } else if (cmd == 17) {
+        appCmd = APPCOMMAND_MEDIA_PREVIOUSTRACK;
+        vk = VK_MEDIA_PREV_TRACK;
+    } else {
+        return false;
+    }
+    if (targetHwnd && IsWindow(targetHwnd)) {
+        DWORD_PTR res = 0;
+        if (SendMessageTimeoutW(targetHwnd, WM_APPCOMMAND, reinterpret_cast<WPARAM>(targetHwnd),
+                                MAKELPARAM(0, appCmd), SMTO_ABORTIFHUNG, 250, &res) && res != 0)
+            return true;
+    }
+    INPUT in[2]{};
+    in[0].type = in[1].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = in[1].ki.wVk = vk;
+    in[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    in[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+    return SendInput(2, in, sizeof(INPUT)) == 2;
+}
+
+} // namespace wasapi_media
+
+Pic exeIconCover(const wstring &exePath) {
+    if (exePath.empty()) return {};
+    HICON hi = nullptr;
+    if (ExtractIconExW(exePath.c_str(), 0, &hi, nullptr, 1) == 0 || !hi) {
+        SHFILEINFOW sfi{};
+        if (SHGetFileInfoW(exePath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON)) hi = sfi.hIcon;
+    }
+    if (!hi) return {};
+    Pic out(new Bitmap(96, 96, PixelFormat32bppPARGB));
+    {
+        Graphics g(out.get());
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        g.Clear(Color(0xff121318));
+        Bitmap iconBmp(hi);
+        if (iconBmp.GetLastStatus() == Ok)
+            g.DrawImage(&iconBmp, Rect(20, 20, 56, 56));
+    }
+    DestroyIcon(hi);
+    return out;
+}
+
 DWORD WINAPI mediaLoop(void *) {
     using namespace rt;
     auto hr = RoInitialize(RO_INIT_MULTITHREADED);
     {
         Obj mgr;
+        wasapi_media::AudioFallbackScanner fallbackScan;
         wstring prev;
+        HWND lastFallbackHwnd = nullptr;
         Ticks lastTry = 0;
         while (!stopMedia) {
             MediaCommand pending;
@@ -357,8 +745,10 @@ DWORD WINAPI mediaLoop(void *) {
             int cmd = pending.code;
             if (!needMedia && cmd < 0) {
                 mgr.clear();
+                fallbackScan.reset();
                 lastTry = 0;
                 prev.clear();
+                lastFallbackHwnd = nullptr;
                 WaitForSingleObject(mediaKick, INFINITE);
                 continue;
             }
@@ -370,8 +760,10 @@ DWORD WINAPI mediaLoop(void *) {
             Obj session;
             if (mgr && FAILED(call(mgr, 6, session.put()))) mgr.clear();
             auto m = std::make_unique<Playing>();
+            bool smtcActive = false;
+            Obj prop;
             if (session) {
-                auto prop = result(get(session, 7));
+                prop = result(get(session, 7));
                 auto state = get(session, 9);
                 m->connected = true;
                 readTrack(session, prop, *m);
@@ -391,7 +783,8 @@ DWORD WINAPI mediaLoop(void *) {
                 double rate = val<double>(get(state, 10), 6, 1.);
                 if (m->playing && delta > 0 && delta < m->duration + 1 && rate > 0 && rate < 16)
                     m->position += delta * rate;
-                if (cmd >= 0) {
+                smtcActive = m->playing && m->hasTrackMeta;
+                if (cmd >= 0 && (smtcActive || !lastFallbackHwnd)) {
                     Obj op;
                     if (cmd == 23)
                         op = get(session, 23, BYTE(!m->shuffle));
@@ -406,20 +799,49 @@ DWORD WINAPI mediaLoop(void *) {
                     } else if (cmd == 16 || cmd == 17 || cmd == 20)
                         op = get(session, cmd);
                     if (!wait(op, 1200) || !val<BYTE>(op, 8)) PostMessageW(mainWnd, wmMedia, 1, 0);
+                    cmd = -1;
                 }
-                wstring key = m->sourceAumid + L"\n" + m->key;
+            }
+
+            // Universal WASAPI audio session fallback: catches AIMP, foobar2000, VLC, mpv,
+            // custom players, and any active app outputting sound when SMTC isn't actively playing.
+            bool usedFallback = false;
+            if (!smtcActive && !testing) {
+                Playing fb;
+                if (fallbackScan.probe(fb)) {
+                    usedFallback = true;
+                    lastFallbackHwnd = fb.fallbackHwnd;
+                    if (cmd >= 0) {
+                        if (!wasapi_media::sendFallbackControl(cmd, fb.fallbackHwnd))
+                            PostMessageW(mainWnd, wmMedia, 1, 0);
+                        cmd = -1;
+                    }
+                    *m = std::move(fb);
+                } else {
+                    lastFallbackHwnd = nullptr;
+                }
+            } else {
+                lastFallbackHwnd = nullptr;
+            }
+
+            if (m->connected) {
+                wstring key = m->sourceAumid + L"\n" + m->key + (m->fallback ? L"\n" + m->fallbackExe : L"");
                 if (prev != key) {
                     prev = key;
                     m->changed = true;
-                    m->image = art(prop);
+                    if (!usedFallback && prop) m->image = art(prop);
                 }
             } else {
-                if (cmd >= 0) PostMessageW(mainWnd, wmMedia, 1, 0);
+                if (cmd >= 0) {
+                    if (!wasapi_media::sendFallbackControl(cmd, nullptr))
+                        PostMessageW(mainWnd, wmMedia, 1, 0);
+                }
                 prev.clear();
                 m->changed = true;
             }
+            bool anyActive = m->connected;
             if (!stopMedia && PostMessageW(mainWnd, wmMedia, 0, (LPARAM)m.get())) m.release();
-            WaitForSingleObject(mediaKick, cmd >= 0 ? 160 : session ? 1100 : 2250);
+            WaitForSingleObject(mediaKick, pending.code >= 0 ? 160 : anyActive ? 1000 : 1800);
         }
     }
     if (SUCCEEDED(hr)) RoUninitialize();
@@ -432,7 +854,12 @@ void receiveMedia(Playing *raw) {
     unique_ptr<Playing> t(raw);
     if (!t) return;
     if (t->changed) {
-        cover = fromData({t->image.data(), (DWORD)t->image.size()}, 156);
+        if (!t->image.empty())
+            cover = fromData({t->image.data(), (DWORD)t->image.size()}, 156);
+        else if (!t->fallbackExe.empty())
+            cover = exeIconCover(t->fallbackExe);
+        else
+            cover.reset();
         vector<BYTE>().swap(t->image);
     }
     if (!sameTrack(snapshot(song), *t)) {

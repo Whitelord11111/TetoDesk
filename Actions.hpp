@@ -824,6 +824,37 @@ void useAction(int id, int kind) {
         case A_ECO:
             p.eco = !p.eco;
             break;
+        case A_UPDATE_AUTO:
+            p.updateCheck = !p.updateCheck;
+            if (!p.updateCheck) updater::engine.hidePopup();
+            notify(p.updateCheck ? L"Автопроверка обновлений включена"
+                                 : L"Оповещения об обновлениях отключены");
+            break;
+        case A_UPDATE_CHECK:
+            updater::engine.checkAsync(true);
+            notify(L"Проверка обновлений на GitHub…");
+            return;
+        case A_UPDATE_NOW:
+            updater::engine.downloadAndInstallAsync();
+            return;
+        case A_UPDATE_LATER:
+            updater::engine.hidePopup();
+            return;
+        case A_UPDATE_MUTE:
+            p.updateCheck = 0;
+            updater::engine.hidePopup();
+            notify(L"Оповещения об обновлениях отключены (включить можно в Настройках)");
+            break;
+        case A_UPDATE_WEB: {
+            wstring url = updater::REPO_WEB_URL;
+            {
+                std::lock_guard<std::mutex> g(updater::engine.lock);
+                if (!updater::engine.latest.htmlUrl.empty()) url = updater::engine.latest.htmlUrl;
+            }
+            updater::engine.hidePopup();
+            run(url);
+            return;
+        }
         case A_FPS:
             p.fps = p.fps >= 60 ? 30 : p.fps >= 30 ? 15 : 60;
             break;

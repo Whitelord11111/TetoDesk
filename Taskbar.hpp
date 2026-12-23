@@ -226,10 +226,25 @@ struct Enumeration {
     }
 };
 
+// ShowWindowAsync can fail with ERROR_ACCESS_DENIED for elevated windows and
+// console hosts. Ask the window to handle its own system-menu command instead.
+enum class WindowStateRequest { Restore, Minimize };
+bool requestWindowState(const AppWindow &w, WindowStateRequest request,
+                        decltype(&ShowWindowAsync) show = ShowWindowAsync) {
+    if (!w.valid()) return false;
+    const bool restore = request == WindowStateRequest::Restore;
+    if (show(w.handle, restore ? SW_RESTORE : SW_MINIMIZE)) return true;
+    if (!w.valid()) return false;
+    return PostMessageW(w.handle, WM_SYSCOMMAND, restore ? SC_RESTORE : SC_MINIMIZE, 0) != FALSE;
+}
+
 // The UI revalidates both the frame PID and the hosted UWP process at the point of use.
 bool activateWindow(const AppWindow &w) {
     if (!w.valid()) return false;
-    if (IsIconic(w.handle)) ShowWindowAsync(w.handle, SW_RESTORE);
+    if (IsIconic(w.handle) && !requestWindowState(w, WindowStateRequest::Restore)) {
+        notify(L"Не удалось развернуть окно");
+        return false;
+    }
     if (SetForegroundWindow(w.handle)) return true;
     FLASHWINFO flash{sizeof(flash), w.handle, FLASHW_TRAY | FLASHW_CAPTION, 3, 0};
     FlashWindowEx(&flash);
@@ -237,10 +252,10 @@ bool activateWindow(const AppWindow &w) {
 }
 
 enum class Click { Launch, Minimize, Focus, Cycle };
-Click clickAction(size_t count, bool active, bool forceNew) {
+Click clickAction(size_t count, bool active, bool forceNew, bool minimized = false) {
     if (!count || forceNew) return Click::Launch;
     if (count > 1) return Click::Cycle;
-    return active ? Click::Minimize : Click::Focus;
+    return active && !minimized ? Click::Minimize : Click::Focus;
 }
 
 // EnumWindows follows Z order. Keep a ring across foreground changes or three
@@ -812,13 +827,15 @@ void getPins() {
 void clickDockApp(DockApp app, bool forceNew = false) {
     HWND active = GetForegroundWindow();
     using namespace taskbar;
-    switch (clickAction(app.windows.size(), !app.windows.empty() && app.windows.front().handle == active,
-                        forceNew)) {
+    // Windows can report an iconic window as foreground even after a failed restore.
+    bool current = !app.windows.empty() && app.windows.front().handle == active;
+    switch (clickAction(app.windows.size(), current, forceNew, current && IsIconic(active))) {
     case Click::Launch:
         tracker.launch(app.path);
         return;
     case Click::Minimize:
-        if (app.windows.front().valid()) ShowWindowAsync(active, SW_MINIMIZE);
+        if (!requestWindowState(app.windows.front(), WindowStateRequest::Minimize))
+            notify(L"Не удалось свернуть окно");
         return;
     case Click::Focus:
         activateWindow(app.windows.front());

@@ -15,16 +15,46 @@
 #include <vector>
 
 struct VideoRuntime {
+    using FnMFStartup = HRESULT(WINAPI *)(ULONG, DWORD);
+    using FnMFShutdown = HRESULT(WINAPI *)();
+    using FnMFCreateAttributes = HRESULT(WINAPI *)(IMFAttributes **, UINT32);
+    using FnMFCreateMediaType = HRESULT(WINAPI *)(IMFMediaType **);
+    using FnMFCreateDXGIDeviceManager = HRESULT(WINAPI *)(UINT *, IMFDXGIDeviceManager **);
+    using FnMFCreateSourceReaderFromURL = HRESULT(WINAPI *)(LPCWSTR, IMFAttributes *, IMFSourceReader **);
+
+    HMODULE modPlat = nullptr, modRW = nullptr;
+    FnMFStartup fnStartup = nullptr;
+    FnMFShutdown fnShutdown = nullptr;
+    FnMFCreateAttributes fnCreateAttributes = nullptr;
+    FnMFCreateMediaType fnCreateMediaType = nullptr;
+    FnMFCreateDXGIDeviceManager fnCreateDXGIDeviceManager = nullptr;
+    FnMFCreateSourceReaderFromURL fnCreateSourceReaderFromURL = nullptr;
+    bool attempted = false;
     bool started = false;
+
     bool ensure() {
         if (started) return true;
-        HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+        if (attempted) return false;
+        attempted = true;
+        modPlat = LoadLibraryW(L"mfplat.dll");
+        modRW = LoadLibraryW(L"mfreadwrite.dll");
+        if (!modPlat || !modRW) return false;
+        fnStartup = reinterpret_cast<FnMFStartup>(GetProcAddress(modPlat, "MFStartup"));
+        fnShutdown = reinterpret_cast<FnMFShutdown>(GetProcAddress(modPlat, "MFShutdown"));
+        fnCreateAttributes = reinterpret_cast<FnMFCreateAttributes>(GetProcAddress(modPlat, "MFCreateAttributes"));
+        fnCreateMediaType = reinterpret_cast<FnMFCreateMediaType>(GetProcAddress(modPlat, "MFCreateMediaType"));
+        fnCreateDXGIDeviceManager =
+            reinterpret_cast<FnMFCreateDXGIDeviceManager>(GetProcAddress(modPlat, "MFCreateDXGIDeviceManager"));
+        fnCreateSourceReaderFromURL =
+            reinterpret_cast<FnMFCreateSourceReaderFromURL>(GetProcAddress(modRW, "MFCreateSourceReaderFromURL"));
+        if (!fnStartup || !fnShutdown || !fnCreateAttributes || !fnCreateMediaType || !fnCreateSourceReaderFromURL)
+            return false;
+        HRESULT hr = fnStartup(MF_VERSION, MFSTARTUP_LITE);
         started = SUCCEEDED(hr);
         return started;
     }
     void shutdown() {
-        if (!started) return;
-        MFShutdown();
+        if (started && fnShutdown) fnShutdown();
         started = false;
     }
 };
@@ -234,12 +264,12 @@ inline Pic extractVideoPoster(const wstring &path, int maxDim = 900) {
     if (!videoRuntime.ensure()) return {};
 
     IMFAttributes *attrs = nullptr;
-    if (FAILED(MFCreateAttributes(&attrs, 2)) || !attrs) return {};
+    if (FAILED(videoRuntime.fnCreateAttributes(&attrs, 2)) || !attrs) return {};
     attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
     attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
 
     IMFSourceReader *reader = nullptr;
-    HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), attrs, &reader);
+    HRESULT hr = videoRuntime.fnCreateSourceReaderFromURL(path.c_str(), attrs, &reader);
     attrs->Release();
     if (FAILED(hr) || !reader) return {};
 
@@ -247,7 +277,7 @@ inline Pic extractVideoPoster(const wstring &path, int maxDim = 900) {
     reader->SetStreamSelection(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
 
     IMFMediaType *outType = nullptr;
-    if (SUCCEEDED(MFCreateMediaType(&outType)) && outType) {
+    if (SUCCEEDED(videoRuntime.fnCreateMediaType(&outType)) && outType) {
         outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
         hr = reader->SetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, outType);
@@ -819,24 +849,25 @@ private:
         frameDurMs = 33.333;
 
         // 1. Try Hardware DXVA + D3D11 Video Processor zero-copy path first.
-        if (allowHardware && compositor.ready && compositor.videoSupport && compositor.dev) {
+        if (allowHardware && compositor.ready && compositor.videoSupport && compositor.dev &&
+            videoRuntime.fnCreateDXGIDeviceManager) {
             UINT resetTok = 0;
-            if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetTok, &mgr)) && mgr) {
+            if (SUCCEEDED(videoRuntime.fnCreateDXGIDeviceManager(&resetTok, &mgr)) && mgr) {
                 HRESULT hr = mgr->ResetDevice(compositor.dev, resetTok);
                 if (SUCCEEDED(hr)) {
                     IMFAttributes *attrs = nullptr;
-                    if (SUCCEEDED(MFCreateAttributes(&attrs, 4)) && attrs) {
+                    if (SUCCEEDED(videoRuntime.fnCreateAttributes(&attrs, 4)) && attrs) {
                         attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
                         attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
                         attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, mgr);
-                        hr = MFCreateSourceReaderFromURL(path.c_str(), attrs, &reader);
+                        hr = videoRuntime.fnCreateSourceReaderFromURL(path.c_str(), attrs, &reader);
                         attrs->Release();
                     }
                     if (SUCCEEDED(hr) && reader) {
                         reader->SetStreamSelection(DWORD(MF_SOURCE_READER_ALL_STREAMS), FALSE);
                         reader->SetStreamSelection(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
                         IMFMediaType *outType = nullptr;
-                        if (SUCCEEDED(MFCreateMediaType(&outType)) && outType) {
+                        if (SUCCEEDED(videoRuntime.fnCreateMediaType(&outType)) && outType) {
                             outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
                             outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_ARGB32);
                             hr = reader->SetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
@@ -861,10 +892,10 @@ private:
         // 2. Fallback to fast CPU video-processing path if hardware path wasn't available.
         if (!reader) {
             IMFAttributes *attrs = nullptr;
-            if (FAILED(MFCreateAttributes(&attrs, 2)) || !attrs) return false;
+            if (FAILED(videoRuntime.fnCreateAttributes(&attrs, 2)) || !attrs) return false;
             attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
             attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-            HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), attrs, &reader);
+            HRESULT hr = videoRuntime.fnCreateSourceReaderFromURL(path.c_str(), attrs, &reader);
             attrs->Release();
             if (FAILED(hr) || !reader) return false;
 
@@ -872,7 +903,7 @@ private:
             reader->SetStreamSelection(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
 
             IMFMediaType *outType = nullptr;
-            if (SUCCEEDED(MFCreateMediaType(&outType)) && outType) {
+            if (SUCCEEDED(videoRuntime.fnCreateMediaType(&outType)) && outType) {
                 outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
                 outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
                 hr = reader->SetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, outType);

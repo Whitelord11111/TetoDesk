@@ -1,6 +1,8 @@
-# Teto Desk 2.3.0
+# Teto Desk 2.3.1
 
 Портативная студия оформления рабочего стола **Windows 10 и Windows 11 (x64)** в эстетике Касане Тето. Написана на чистом C++17 (Win32 / Direct3D 11 / DirectComposition / Media Foundation / WIC / WASAPI) — один исполняемый файл без Electron, WebView2, установщика и прав администратора.
+
+> **Скачать готовый `.exe` (Zig НЕ нужен!):** откройте [Releases (последняя версия)](https://github.com/Whitelord11111/TetoDesk/releases/latest), скачайте **`TetoDesk.exe`** (или `TetoDesk-2.3.1-win64.zip`) и запустите. Установка, Zig и права администратора **не требуются** — Zig нужен *только* если вы хотите скомпилировать проект из исходников. Если Windows SmartScreen покажет предупреждение на неподписанный файл, нажмите **«Подробнее» → «Выполнить в любом случае»**.
 
 > **English summary:** Portable native C++17 desktop studio for **Windows 10 (1903–22H2) & Windows 11 (21H2–26H2)** themed around Kasane Teto — 60fps live wallpapers (MP4/GIF/WebP + any video format via optional background `ffmpeg` cache + **Wallpaper Engine pass-through**), Dynamic Island 2.0 (live lyrics, system OSD, RAM-only clipboard history, top-bezel X-locked drag), Adaptive Smart Dock with **hover window switcher HUD**, smooth 60fps drag-to-reorder for pinned & open apps, **custom smoked-obsidian System Tray HUD** with its own **right-click context HUD** (Open / Win Menu / Close / End Process), per-app `Alt+Wheel` volume, 10 desktop widgets, 11 WASAPI audio visualizers, and full **NVIDIA Instant Replay** compatibility. Single portable `.exe`, ~28–35 MB RAM in idle/eco mode, zero Electron, zero telemetry. Build from source with Zig 0.17.0 via `.\Build.ps1`.
 
@@ -51,8 +53,8 @@
 
 ## Быстрый старт
 
-1. Скачайте `TetoDesk-2.3.0-win64.zip` со страницы [Releases](https://github.com/Whitelord11111/TetoDesk/releases) и распакуйте в любую папку.
-2. Запустите `TetoDesk.exe` — установка и права администратора не требуются.
+1. Скачайте **`TetoDesk.exe`** или `TetoDesk-2.3.1-win64.zip` со страницы [Releases](https://github.com/Whitelord11111/TetoDesk/releases/latest) (если скачали ZIP — распакуйте в любую папку).
+2. Запустите `TetoDesk.exe` — установка, Zig и права администратора **не требуются**. Если сработает Windows SmartScreen, нажмите **«Подробнее» → «Выполнить в любом случае»**.
 3. Откройте студию сочетанием `Win+Alt+T`, кнопкой `||.` в доке или через значок в трее.
 
 При закрытии окна крестиком студия сворачивается в фон. Для полного выхода выберите **«Выйти из Teto Desk»** в трее или в разделе «Настройки» — штатная панель задач Windows будет возвращена автоматически.

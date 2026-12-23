@@ -2,6 +2,19 @@
 #ifdef TETO_TEST
 #include "Tests.hpp"
 #endif
+
+static LONG WINAPI crashReport(EXCEPTION_POINTERS *ep) {
+    if (!testing && ep && ep->ExceptionRecord) {
+        wchar_t msg[384]{};
+        swprintf(msg, 384,
+                 L"Не удалось запустить Teto Desk (код исключения 0x%08lX по адресу 0x%p).\n\n"
+                 L"Убедитесь, что используется 64-битная Windows 10/11 и актуальные драйверы видеокарты.",
+                 ep->ExceptionRecord->ExceptionCode, ep->ExceptionRecord->ExceptionAddress);
+        MessageBoxW(nullptr, msg, L"Teto Desk", MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR args, int) {
     inst = hi;
     epoch = now();
@@ -9,6 +22,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR args, int) {
 #ifdef TETO_TEST
     testing = true;
     if (wstring(args) == L"--dock-fixture") return fixtureMain();
+#else
+    SetUnhandledExceptionFilter(crashReport);
 #endif
     HANDLE one =
         CreateMutexW(nullptr, FALSE, testing ? L"Local\\TetoDesk.Test.1" : L"Local\\TetoDesk.Studio.1");
@@ -20,7 +35,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR args, int) {
     auto hr = OleInitialize(nullptr);
     ULONG_PTR token;
     GdiplusStartupInput cfg;
-    if (GdiplusStartup(&token, &cfg, nullptr) != Ok) return 2;
+    if (GdiplusStartup(&token, &cfg, nullptr) != Ok) {
+        if (!testing)
+            MessageBoxW(nullptr, L"Не удалось инициализировать GDI+ (компонент Windows).", L"Teto Desk",
+                        MB_OK | MB_ICONERROR);
+        return 2;
+    }
     wchar_t path[2048]{};
     GetModuleFileNameW(nullptr, path, 2048);
     exe = path;

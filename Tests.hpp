@@ -122,8 +122,33 @@ void panelVisibilityChecks() {
     updateDesk();
 }
 
+// Exercise the denied-show path on an isolated HWND. Inspect the queued
+// system command without applying it to any window on the user's desktop.
+void dockWindowStateChecks() {
+    using namespace taskbar;
+    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"TetoDesk QA", WS_OVERLAPPEDWINDOW,
+                             0, 0, 32, 32, nullptr, nullptr, inst, nullptr);
+    if (!h) return check(false, "create isolated dock command target");
+    AppWindow w{h, GetCurrentProcessId(), GetCurrentProcessId()};
+    auto denied = [](HWND, int) -> BOOL { SetLastError(ERROR_ACCESS_DENIED); return FALSE; };
+    auto accepted = [](HWND, int cmd) -> BOOL { return cmd == SW_RESTORE; };
+    MSG msg{};
+    auto pending = [&]() { return PeekMessageW(&msg, h, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE) != FALSE; };
+    check(requestWindowState(w, WindowStateRequest::Restore, denied) && pending() &&
+              msg.wParam == SC_RESTORE && !pending(), "denied show posts one restore command");
+    check(requestWindowState(w, WindowStateRequest::Minimize, denied) && pending() &&
+              msg.wParam == SC_MINIMIZE && !pending(), "denied show posts one minimize command");
+    check(requestWindowState(w, WindowStateRequest::Restore, accepted) && !pending(),
+          "accepted show does not send duplicate system command");
+    ++w.ownerPid;
+    check(!requestWindowState(w, WindowStateRequest::Restore, denied) && !pending(),
+          "dock rejects a stale window owner before sending commands");
+    DestroyWindow(h);
+}
+
 void dockLogic() {
     using namespace taskbar;
+    dockWindowStateChecks();
     check(eligible(L"Window", 0, false, false) && eligible(L"Window", WS_EX_APPWINDOW, true, false) &&
           !eligible(L"Window", 0, true, false) && !eligible(L"Window", 0, false, true) &&
           !eligible(L"Window", WS_EX_TOOLWINDOW, false, false) &&
@@ -134,9 +159,42 @@ void dockLogic() {
     check(clickAction(0, false, false) == Click::Launch && clickAction(1, false, false) == Click::Focus &&
           clickAction(1, true, false) == Click::Minimize && clickAction(2, true, false) == Click::Cycle &&
           clickAction(2, true, true) == Click::Launch, "click semantics");
+    check(clickAction(1, true, false, true) == Click::Focus &&
+              clickAction(1, false, false, true) == Click::Focus &&
+              clickAction(1, true, true, true) == Click::Launch,
+          "foreground but minimized window is restored, Shift still opens a new window");
     check(steamLauncher(L"D:\\Games\\Steam\\bin\\cef\\cef.win64\\steamwebhelper.exe") ==
               L"D:\\Games\\Steam\\steam.exe" && steamLauncher(L"D:\\Other\\steamwebhelper.exe").empty(),
           "Steam CEF window uses the correct installation's launcher");
+
+    // Universal WASAPI media fallback title/artist parser checks (AIMP, VLC, custom players)
+    {
+        wstring t, a;
+        wasapi_media::parseWindowTrack(L"Kasane Teto - Override - AIMP", L"AIMP", t, a);
+        check(t == L"Override" && a == L"Kasane Teto", "WASAPI parser extracts AIMP artist and title");
+        wasapi_media::parseWindowTrack(L"▶ Mesmerizer.flac - foobar2000", L"foobar2000", t, a);
+        check(t == L"Mesmerizer" && a == L"foobar2000", "WASAPI parser strips glyph, extension, and player suffix");
+        wasapi_media::parseWindowTrack(L"TetoPlayer", L"TetoPlayer", t, a);
+        check(t == L"TetoPlayer" && !a.empty(), "WASAPI parser handles custom player window cleanly");
+    }
+
+    // Built-in GitHub updater semver + release JSON parser checks
+    {
+        check(updater::isNewerVersion(L"v2.3.2", L"2.3.1") && updater::isNewerVersion(L"2.10.0", L"2.3.1") &&
+                  updater::isNewerVersion(L"3.0.0", L"2.3.1") && !updater::isNewerVersion(L"2.3.1", L"2.3.1") &&
+                  !updater::isNewerVersion(L"2.3.0", L"2.3.1"),
+              "updater semver comparison");
+        updater::ReleaseInfo rel;
+        const string sample =
+            R"({"tag_name":"v2.3.2","html_url":"https://github.com/Whitelord11111/TetoDesk/releases/tag/v2.3.2",)"
+            R"("body":"## Hotfix\n- Universal AIMP support","assets":[{"name":"SHA256SUMS.txt","size":120,)"
+            R"("browser_download_url":"https://github.com/Whitelord11111/TetoDesk/releases/download/v2.3.2/SHA256SUMS.txt"},)"
+            R"({"name":"TetoDesk.exe","size":29510656,)"
+            R"("browser_download_url":"https://github.com/Whitelord11111/TetoDesk/releases/download/v2.3.2/TetoDesk.exe"}]})";
+        check(updater::parseReleaseJson(sample, rel) && rel.version == L"2.3.2" && rel.expectedSize == 29510656 &&
+                  rel.downloadUrl.find(L"/TetoDesk.exe") != wstring::npos,
+              "updater GitHub release JSON parser");
+    }
     wchar_t systemDir[MAX_PATH]{};
     check(GetSystemDirectoryW(systemDir, MAX_PATH) &&
           launcherKey(wstring(systemDir) + L"\\notepad.exe") ==
@@ -725,6 +783,38 @@ void liveDockCheck() {
         auto latency = now() - closeAt;
         logTest("WinEvent close to new snapshot %llu ms", latency);
         check(count() == 1 && latency < 300, "live window update < 300 ms");
+        // Only interact with the off-screen test process. Drive the real hit
+        // target after the group shrinks from two windows to a single one.
+        if (count() == 1) {
+            const auto one = findApp()->windows.front();
+            auto denied = [](HWND, int) -> BOOL { SetLastError(ERROR_ACCESS_DENIED); return FALSE; };
+            const auto toggle = [&](taskbar::WindowStateRequest req, bool minimized) {
+                return one.ownerPid == proc.dwProcessId && taskbar::requestWindowState(one, req, denied) &&
+                       until(1600, [&] { return one.valid() && bool(IsIconic(one.handle)) == minimized; });
+            };
+            using taskbar::WindowStateRequest;
+            check(toggle(WindowStateRequest::Minimize, true) && toggle(WindowStateRequest::Restore, false),
+                  "system menu fallback minimizes and restores a live fixture");
+            bool minimized = toggle(WindowStateRequest::Minimize, true);
+            until(1200, [] { return motion.rail.elapsed >= DockLayout::DURATION && !motion.dockNeedsPaint; });
+            repaint(DOCK);
+            const auto *slot = motion.rail.find(app.key);
+            bool restored = false;
+            if (minimized && slot && one.valid() && IsIconic(one.handle)) {
+                const int x = lroundf((dockWidth() * .5f + slot->x) * dock.z);
+                const int y = lroundf((heights[DOCK] - 36.f) * dock.z);
+                const auto *hit = dockApp(dock.b.detect(x / dock.z, y / dock.z));
+                if (hit && hit->windows.size() == 1 && hit->windows.front().handle == one.handle &&
+                    hit->windows.front().ownerPid == proc.dwProcessId) {
+                    unsigned launches = taskbar::tracker.testLaunches;
+                    SendMessageW(dock.handle, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+                    SendMessageW(dock.handle, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+                    restored = until(1600, [&] { return one.valid() && !IsIconic(one.handle); }) &&
+                               taskbar::tracker.testLaunches == launches;
+                }
+            }
+            check(restored, "dock click restores a minimized live fixture without relaunching it");
+        }
         dockCommand(app, DockVerb::Close, 0);
         check(until(2500, [&]() { return !count(); }), "last window leaves Dock");
     }

@@ -50,6 +50,7 @@ using Ticks = ULONGLONG;
 constexpr float PI = 3.1415926536f, TAU = 2 * PI;
 // Strict 4px / 8px studio grid: 240 sidebar + 28 pad + 824 content + 28 pad = 1120x720.
 constexpr int DW = 1120, DH = 720, COUNT = 10;
+constexpr const wchar_t *APP_VERSION = L"2.3.1";
 
 enum Kind {
     CLOCK,
@@ -77,7 +78,7 @@ enum Kind {
 
 constexpr int wmTray = WM_APP + 10, wmOpen = WM_APP + 11, wmMedia = WM_APP + 12, wmWeather = WM_APP + 13,
               wmLock = WM_APP + 14, wmLyrics = WM_APP + 25, wmSysTray = WM_APP + 26,
-              wmVideoReady = WM_APP + 27, wmVideoConverted = wmVideoReady;
+              wmVideoReady = WM_APP + 27, wmVideoConverted = wmVideoReady, wmUpdate = WM_APP + 30;
 
 const wchar_t *names[] = {L"Часы", L"Сейчас играет", L"Визуализатор", L"Система", L"Погода",
                           L"Мир",  L"Календарь",     L"Снежный шар",  L"Фокус",   L"Задачи"};
@@ -348,8 +349,9 @@ struct Pref {
     int lyrics = 1, osd = 1;
     int dockTop = 1;
     int focusAutoPause = 1, focusIdleMin = 5;
+    int updateCheck = 1;
     int px[NWIN]{}, py[NWIN]{}, size[NWIN]{};
-    wstring city, custom;
+    wstring city, custom, skipVersion;
     vector<wstring> pins, tasks;
     int done = 0;
     Pref() {
@@ -427,9 +429,11 @@ void settings(bool save) {
     ITEM(dockTop);
     ITEM(focusAutoPause);
     ITEM(focusIdleMin, 0, 60);
+    ITEM(updateCheck);
 #undef ITEM
     s(L"city", p.city);
     s(L"custom", p.custom);
+    s(L"skipVersion", p.skipVersion);
     constexpr int currentVersion = 23;
     if (save) wr(L"cfgVer", num(currentVersion));
     int cfgVer = save ? currentVersion : ri(L"cfgVer", 20, 0, 100);

@@ -746,6 +746,9 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             KillTimer(h, 2);
             moveMain(false);
             updateDesk(true);
+        } else if (wp == 4) {
+            KillTimer(h, 4);
+            if (!testing && p.updateCheck) updater::engine.checkAsync(false);
         }
         return 0;
     case WM_DPICHANGED:
@@ -995,6 +998,9 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             run(L"ms-settings:lockscreen");
             run(folder);
         }
+        return 0;
+    case wmUpdate:
+        updater::engine.onMessage(wp, lp);
         return 0;
     case WM_QUERYENDSESSION:
         return TRUE;
@@ -1271,6 +1277,53 @@ LRESULT CALLBACK cornerProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, m, wp, lp);
 }
 
+LRESULT CALLBACK updatePopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    auto &up = updater::engine;
+    float x = GET_X_LPARAM(lp) / max(0.25f, up.z);
+    float y = GET_Y_LPARAM(lp) / max(0.25f, up.z);
+    switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_SETCURSOR:
+        SetCursor(up.btns.hot >= 0 ? curHand : curArrow);
+        return TRUE;
+    case WM_MOUSEMOVE: {
+        track(h);
+        int hit = up.btns.detect(x, y);
+        if (hit != up.btns.hot) {
+            up.btns.hot = hit;
+            up.paint();
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (up.btns.hot != -1) {
+            up.btns.hot = -1;
+            up.paint();
+        }
+        return 0;
+    case WM_LBUTTONDOWN:
+        up.btns.down = up.btns.detect(x, y);
+        SetCapture(h);
+        up.paint();
+        return 0;
+    case WM_LBUTTONUP: {
+        int id = up.btns.down;
+        up.btns.down = -1;
+        ReleaseCapture();
+        if (id >= 0 && id == up.btns.detect(x, y)) useAction(id, STUDIO);
+        else up.paint();
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        up.btns.down = -1;
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
 HHOOK wheelHook = nullptr;
 
 static bool pointInDockBar(POINT pt) {
@@ -1394,6 +1447,7 @@ void startMain() {
     addClass(L"TetoDesk.TrayFlyout.1", trayFlyoutProc);
     addClass(L"TetoDesk.TrayCtx.1", trayCtxProc);
     addClass(L"TetoDesk.WinPeek.1", winPeekProc);
+    addClass(L"TetoDesk.Update.1", updatePopupProc);
     mainWnd =
         CreateWindowExW(WS_EX_APPWINDOW, mainClass, L"Teto Desk", WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU, 0,
                         0, 1, 1, nullptr, nullptr, inst, nullptr);
@@ -1409,6 +1463,7 @@ void startMain() {
         systray::engine.start(mainWnd);
         if (!wheelHook) wheelHook = SetWindowsHookExW(WH_MOUSE_LL, lowLevelWheelProc, inst, 0);
         tray();
+        if (p.updateCheck) SetTimer(mainWnd, 4, 7000, nullptr);
     }
     if (!taskbar::tracker.start(mainWnd)) {
         p.hideTaskbar = 0;
@@ -1436,6 +1491,7 @@ void cleanup() {
     restoreTaskbarWindows();
     deskCorner.destroy();
     winPeek.destroy();
+    updater::engine.destroy();
     systray::ctxMenu.destroy();
     systray::flyout.destroy();
     systray::engine.stop();

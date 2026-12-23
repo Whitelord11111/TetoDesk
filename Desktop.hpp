@@ -1258,6 +1258,7 @@ void tick() {
         }
         syncTaskbar(false);
         checkForeground();
+        if (updater::engine.visible && (game || showWnd || locked)) updater::engine.hidePopup();
         deskCorner.sync(p.desk && p.dock && !dockBarFill && !game && !showWnd && !locked);
         for (int k : {ISLAND, DOCK}) {
             if (!isEnabled(k) || !(k == ISLAND ? p.top : p.dockTop)) continue;

@@ -181,16 +181,19 @@ void widget(C &c, int kind, bool demo = false) {
             c.box(20, 134, (w - 40.f) * secFrac, 3, 1.5f, ac);
         }
         break;
-    case MUSIC:
+    case MUSIC: {
+        bool liveStream = song.connected && song.playing && song.duration <= 0;
         album(c, 16, 16, 56, 10);
         c.tx(currentTitle(), 84, 16, w - 140.f, 28, 15, fg, 1);
         c.tx(currentBy(), 84, 44, w - 140.f, 20, 13, muted);
         likeButton(c, w - 32.f, 40);
-        waveSeekbar(c, A_SEEK, 16, 92, w - 32.f, fraction(), demo ? 0.9f : motion.waveAmp);
-        c.mono(timeStr(int(song.elapsed())), 16, 106, 60, 36, 12, muted);
-        c.mono(song.duration ? timeStr(int(song.duration)) : L"–:––", w - 76.f, 106, 60, 36, 12, muted, 2);
+        waveSeekbar(c, A_SEEK, 16, 92, w - 32.f, liveStream ? 1.f : fraction(), demo ? 0.9f : motion.waveAmp);
+        c.mono(liveStream ? L"LIVE" : timeStr(int(song.elapsed())), 16, 106, 60, 36, 12, liveStream ? ac : muted);
+        c.mono(liveStream ? song.source : (song.duration ? timeStr(int(song.duration)) : L"–:––"),
+               w - 86.f, 106, 70, 36, 12, muted, 2);
         minimalTransport(c, w * .5f, 124, 44, false);
         break;
+    }
     case FACE: {
         // SIGNAL/04 Hardware OLED + Side-A Cassette Deck (frame_04.png).
         // Top hardware status bar: red tally dot + SIGNAL/04 + white pill active tab
@@ -840,14 +843,16 @@ void dock(C &c, int w, int h, bool demo = false, bool forceBar = false) {
     float rawBar = (sh > area.bottom && sh - area.bottom >= 24) ? float(sh - area.bottom) / zScale : 38.f;
     float barH = barMode ? clamp(rawBar, 36.f, 48.f) : 60.f;
     float capH = barH;
-    float capTop = barMode ? (float(h) - barH + hideOff) : (float(h) - 64.f + hideOff);
-    float baseY = barMode ? (capTop + barH * .5f) : (capTop + 28.f);
+    float canvasH = (barMode && tiles[DOCK].h > 0) ? max(float(h), float(tiles[DOCK].h) / zScale) : float(h);
+    float canvasW = (barMode && tiles[DOCK].w > 0) ? max(float(w), float(tiles[DOCK].w) / zScale) : float(w);
+    float capTop = barMode ? (canvasH - barH + hideOff) : (float(h) - 64.f + hideOff);
+    float baseY = barMode ? (capTop + barH * .5f - 1.5f) : (capTop + 28.f);
 
     auto st = c.g.Save();
     if (barMode) {
-        // Full-width Neutral Graphite obsidian taskbar bar flush against maximized windows (zero wallpaper gap!).
-        c.fade(0.f, capTop, float(w), barH, 0.f, 0xf2131316, 0xf80b0b0d, true);
-        c.line(0.f, capTop + 0.5f, float(w), capTop + 0.5f, 0x22ffffff, 1.f);
+        // Full-width Neutral Graphite obsidian taskbar bar flush to every physical monitor edge (zero 1px DPI gap!).
+        c.fade(-1.f, capTop, canvasW + 2.f, barH + 3.f, 0.f, 0xf6131316, 0xff0a0a0c, true);
+        c.line(0.f, capTop + 0.5f, canvasW, capTop + 0.5f, 0x22ffffff, 1.f);
         if (p.audio && sound.energy > .004f) {
             float glowW = min(capsuleW, float(w) * 0.5f);
             c.fade(centre - glowW * .5f, capTop, glowW, 1.5f, 0.f, op(ac, 0), op(ac, 140), false);
@@ -918,7 +923,7 @@ void dock(C &c, int w, int h, bool demo = false, bool forceBar = false) {
                      trayOpen ? ac : mix(muted, fg, thv));
                 int trayN = demo ? 20 : systray::cachedCount();
                 if (trayN > 0 && !trayOpen) {
-                    c.circle(rx + 16.f, capTop + barH - 4.5f, 1.8f, op(ac, 200));
+                    c.circle(rx + 16.f, capTop + barH - 5.f, 1.8f, op(ac, 200));
                 }
                 if (thv > 0.05f && !trayOpen && !demo) {
                     wstring tip = systray::buttonTooltip();
@@ -1056,7 +1061,7 @@ void dock(C &c, int w, int h, bool demo = false, bool forceBar = false) {
         if (id == A_OPEN) {
             c.box(x - size * .5f, cy - size * .5f, size, size, size * .26f, ac);
             c.tetoMark(x - size * .30f, cy - size * .30f, size * .60f, fg);
-            c.circle(x, capTop + capH - (barMode ? 3.5f : 6.f), barMode ? 1.8f : 2.f, ac);
+            c.circle(x, capTop + capH - (barMode ? 4.5f : 6.f), barMode ? 1.8f : 2.f, ac);
         } else if (id == A_OPEN_START) {
             float d = size * .36f;
             for (int v : {-1, 1})
@@ -1093,9 +1098,9 @@ void dock(C &c, int w, int h, bool demo = false, bool forceBar = false) {
             drawAppIcon(c, app->icon.get(), x, cy, MotionEngine::lerp(size, iconSize, fade),
                         clamp(max(hv, z * 1.45f), 0.f, 1.f));
             int winN = int(app->windows.size());
-            float indY = capTop + capH - (barMode ? 3.5f : 6.f);
+            float indY = capTop + capH - (barMode ? 4.5f : 6.f);
             if (app->foreground) {
-                c.box(x - 6, capTop + capH - (barMode ? 4.5f : 8.f), 12, barMode ? 3.f : 4.f, 1.5f, ac);
+                c.box(x - 6, capTop + capH - (barMode ? 5.5f : 8.f), 12, barMode ? 3.f : 4.f, 1.5f, ac);
                 if (winN >= 2) c.circle(x + 9.5f, indY, 1.6f, 0xd0ffffff);
                 if (winN >= 3) c.circle(x - 9.5f, indY, 1.6f, 0xd0ffffff);
             } else if (winN == 1) {
@@ -1373,12 +1378,15 @@ void island(C &c, float t, int canvasW, bool demo = false) {
             }
 
             // Living crimson sine-wave progress bar (frame_07 flat <-> frame_08 wave)
+            bool liveStream = song.connected && song.playing && song.duration <= 0;
             float wAmp = motion.instant ? 1.f : motion.waveAmp;
-            waveSeekbar(c, A_SEEK, x0 + 20.f, 112.f, 384.f, fraction(), wAmp);
-            c.mono(timeStr(int(song.elapsed())), x0 + 20.f, 120.f, 76.f, 18.f, 11, 0xff8e8e95);
-            wstring remStr = song.duration > 0 ? L"-" + timeStr(max(0, int(ceil(song.duration - song.elapsed()))))
-                                               : L"–:––";
-            c.mono(remStr, x0 + 328.f, 120.f, 76.f, 18.f, 11, 0xff8e8e95, 2);
+            waveSeekbar(c, A_SEEK, x0 + 20.f, 112.f, 384.f, liveStream ? 1.f : fraction(), wAmp);
+            c.mono(liveStream ? L"LIVE" : timeStr(int(song.elapsed())), x0 + 20.f, 120.f, 76.f, 18.f, 11,
+                   liveStream ? ac : 0xff8e8e95);
+            wstring remStr = liveStream ? song.source
+                             : song.duration > 0 ? L"-" + timeStr(max(0, int(ceil(song.duration - song.elapsed()))))
+                                                 : L"–:––";
+            c.mono(remStr, x0 + 296.f, 120.f, 108.f, 18.f, 11, 0xff8e8e95, 2);
 
             // Minimal crisp transport icons with radial glass hover halo
             minimalTransport(c, x0 + 212.f, 160.f, 54.f, true);
@@ -1550,3 +1558,5 @@ void topBar(C &c, int id) {
         c.tx(dateStr(t, L"ddd, d MMM"), 168, 0, w - 180.f, float(h), 12.5f, muted, 0, 1);
     }
 }
+
+#include "Updater.hpp"

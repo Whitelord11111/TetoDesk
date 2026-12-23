@@ -632,7 +632,7 @@ void systemPage(C &c) {
         c.box(sx, 84, 264, 208, 12, panel, edge);
         c.tetoMark(sx + 20, 102, 18, ac);
         c.tx(L"Teto Desk", sx + 46, 100, 120, 22, 14, fg, 1);
-        c.mono(L"2.3.0", sx + 192, 102, 52, 18, 11.5f, dim, 2);
+        c.mono(APP_VERSION, sx + 192, 102, 52, 18, 11.5f, dim, 2);
 
         float appMb = motion.numsInit ? motion.dispOurs : load.ours;
         float privMb = motion.numsInit ? motion.dispPriv : load.priv;
@@ -679,13 +679,34 @@ void systemPage(C &c) {
                   p.wpePass ? L"Пропуск включён" : L"Режим внешних обоев", 0xe7f4, p.wpePass ? 4 : 0);
         }
 
-        // Signature keycap shortcuts strip
+        // Signature keycap shortcuts strip + Update controls
         float kx = float(CX);
         kx += c.keycap(kx, 568, hotkey ? L"Win+Alt+T" : L"Трей") + 6;
         c.tx(L"Студия", kx, 566, 54, 24, 12, dim);
         kx += 76;
         kx += c.keycap(kx, 568, zenHotkey ? L"Win+Alt+Z" : L"Трей") + 6;
         c.tx(L"Режим дзен", kx, 566, 104, 24, 12, dim);
+
+        updater::Stage upSt;
+        wstring upVer;
+        {
+            std::lock_guard<std::mutex> g(updater::engine.lock);
+            upSt = updater::engine.stage;
+            upVer = updater::engine.latest.version;
+        }
+        c.btn(A_UPDATE_AUTO, float(CX + CW - 404), 562, 188, 34,
+              p.updateCheck ? L"Обновления: Вкл" : L"Обновления: Выкл", 0xe777, p.updateCheck ? 4 : 0);
+        if (upSt == updater::Stage::Downloading) {
+            uint64_t dn = updater::engine.dlDone.load(), tt = updater::engine.dlTotal.load();
+            int pct = tt > 0 ? int(roundf(clamp(float(double(dn) / double(tt)), 0.f, 1.f) * 100.f)) : 0;
+            c.btn(A_UPDATE_NOW, float(CX + CW - 208), 562, 208, 34, fmt(L"Скачивание %d%%…", pct), 0xe896, 1);
+        } else if (upSt == updater::Stage::Available && !upVer.empty()) {
+            c.btn(A_UPDATE_NOW, float(CX + CW - 208), 562, 208, 34, L"Обновить до v" + upVer, 0xe896, 1);
+        } else if (upSt == updater::Stage::Checking) {
+            c.btn(A_UPDATE_CHECK, float(CX + CW - 208), 562, 208, 34, L"Проверка…", 0xe777, 0);
+        } else {
+            c.btn(A_UPDATE_CHECK, float(CX + CW - 208), 562, 208, 34, L"Проверить обновления", 0xe896, 0);
+        }
 
         // Footer actions
         c.btn(A_RESET, float(CX), 616, 196, 40, L"Сбросить настройки", 0xe72c, 0);
