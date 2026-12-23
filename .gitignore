@@ -1,0 +1,31 @@
+# Build artifacts
+*.exe
+*.res
+*.obj
+*.pdb
+*.ilk
+*.tlog
+*.zip
+TetoDesk.exe
+TetoDesk.test.exe
+QATeto*
+build/
+zig-cache/
+.zig-cache/
+zig-out/
+
+# Runtime state, logs & local credentials
+*.log
+*.ini
+*.key
+*.tsv
+tmp_*
+QA/
+
+# IDE & OS metadata
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store

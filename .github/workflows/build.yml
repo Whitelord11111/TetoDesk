@@ -1,0 +1,69 @@
+name: Build Teto Desk
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64 (Zig C++17)
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.0"
+
+      - name: Build release binary
+        shell: pwsh
+        run: .\Build.ps1 -Out TetoDesk.exe
+
+      - name: Build test binary
+        shell: pwsh
+        run: .\Build.ps1 -TestBuild -Out TetoDesk.test.exe
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { 'dev' }
+          $zipName = "TetoDesk-$tag-win64.zip"
+          Compress-Archive -Path "TetoDesk.exe", "README.md", "LICENSE" -DestinationPath $zipName -Force
+          $exeHash = (Get-FileHash -Algorithm SHA256 -Path "TetoDesk.exe").Hash
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipName).Hash
+          @(
+            "$exeHash  TetoDesk.exe"
+            "$zipHash  $zipName"
+          ) | Out-File -Encoding ascii -FilePath "SHA256SUMS.txt"
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TetoDesk-win64
+          path: |
+            TetoDesk.exe
+            ${{ env.ZIP_NAME }}
+            SHA256SUMS.txt
+
+      - name: Attach binaries to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            TetoDesk.exe
+            ${{ env.ZIP_NAME }}
+            SHA256SUMS.txt

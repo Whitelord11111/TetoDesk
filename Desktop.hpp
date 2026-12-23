@@ -1,0 +1,1598 @@
+#pragma once
+#include "Studio.hpp"
+#include "Compositor.hpp"
+#include "Video.hpp"
+
+constexpr auto mainClass = L"TetoDesk.Studio.1";
+constexpr auto tileClass = L"TetoDesk.Layer.1";
+constexpr auto screenClass = L"TetoDesk.Stage.1";
+
+HWND desktop = nullptr, defView = nullptr, workerW = nullptr;
+bool raised = false, wallFailed = false, game = false, hiddenDock = false, locked = false, modal = false;
+bool dockOverlapped = false;
+Ticks dockEdgeSince = 0;
+bool lastIconsVisible = false;
+Ticks lastSelfWorkAreaAt = 0;
+Ticks islandOpenAt = 0;
+bool particlesShown = false;
+int paintedBg = -1;
+wstring paintedPath, paintedVideoPath;
+Ticks nextCheck = 0, slowTime = 0, imageTime = 0, fxTime = 0, wakeDock = 0, entered = 0, leaving = 0;
+HWND dragging = nullptr;
+POINT orig{}, origin{};
+bool moved = false;
+Surface mainBuf, stageBuf, fxBuf;
+Pic stageArt;
+bool stageWall = false;
+Ticks screenLast = 0, showHint = 0;
+int screenIndex = 0;
+
+// DirectComposition per-layer state (owned by desktop-engineer)
+LayerTarget layerTargets[WALL];
+bool tileUseDComp[NWIN]{};
+WallCompositor wallComp;
+bool wallUseDComp = false;
+bool wallDCompBroken = false;
+bool batchingDComp = false;
+bool bridgeAttached = false;
+uint64_t lastWallVideoSeq = 0;
+uint64_t lastPreviewVideoSeq = 0;
+Ticks wallFadeStart = 0;
+bool wallFading = false;
+int lastTileX[NWIN]{}, lastTileY[NWIN]{}, lastTileW[NWIN]{}, lastTileH[NWIN]{};
+inline volatile LONG gTaskbarHiddenFlag = 0;
+inline volatile LONG gWorkAreaExpandedFlag = 0;
+inline RECT gOrigWorkArea{};
+bool safetyHooksInstalled = false;
+
+void restoreTaskbarWindows() {
+    bool didTray = InterlockedExchange(&gTaskbarHiddenFlag, 0) != 0;
+    bool didArea = InterlockedExchange(&gWorkAreaExpandedFlag, 0) != 0;
+    if (didTray) {
+        if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) ShowWindow(tray, SW_SHOWNA);
+        for (HWND h = FindWindowExW(nullptr, nullptr, L"Shell_SecondaryTrayWnd", nullptr); h;
+             h = FindWindowExW(nullptr, h, L"Shell_SecondaryTrayWnd", nullptr)) {
+            ShowWindow(h, SW_SHOWNA);
+        }
+    }
+    if (didArea && gOrigWorkArea.right > gOrigWorkArea.left && gOrigWorkArea.bottom > gOrigWorkArea.top) {
+        lastSelfWorkAreaAt = now();
+        SystemParametersInfoW(SPI_SETWORKAREA, 0, &gOrigWorkArea, SPIF_SENDCHANGE);
+    }
+}
+
+LONG WINAPI taskbarCrashFilter(EXCEPTION_POINTERS *) {
+    restoreTaskbarWindows();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+struct TaskbarSafetyGuard {
+    ~TaskbarSafetyGuard() { restoreTaskbarWindows(); }
+};
+inline TaskbarSafetyGuard taskbarSafetyGuard;
+
+bool isStartMenuForeground() {
+    HWND fgWnd = GetForegroundWindow();
+    if (!fgWnd) return false;
+    wchar_t cls[64]{};
+    GetClassNameW(fgWnd, cls, 64);
+    if (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") ||
+        !wcscmp(cls, L"NotifyIconOverflowWindow") || !wcscmp(cls, L"TetoDesk.TrayFlyout.1")) return true;
+    if (!wcscmp(cls, L"Windows.UI.Core.CoreWindow")) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fgWnd, &pid);
+        if (HANDLE pr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+            wchar_t path[512]{};
+            DWORD n = 512;
+            bool isStart = false;
+            if (QueryFullProcessImageNameW(pr, 0, path, &n)) {
+                wstring bn = baseName(path);
+                isStart = !_wcsicmp(bn.c_str(), L"StartMenuExperienceHost") ||
+                          !_wcsicmp(bn.c_str(), L"SearchHost") ||
+                          !_wcsicmp(bn.c_str(), L"SearchApp") ||
+                          !_wcsicmp(bn.c_str(), L"SearchUI");
+            }
+            CloseHandle(pr);
+            return isStart;
+        }
+    }
+    return false;
+}
+
+void syncTaskbar(bool forceRestore = false) {
+    bool wantHide = !forceRestore && !closing && !testing && p.desk && p.dock && p.hideTaskbar;
+    if (wantHide) {
+        // Do not fight the Windows Start menu or Search flyout while open.
+        if (isStartMenuForeground()) return;
+        HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (gOrigWorkArea.bottom <= gOrigWorkArea.top) {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &gOrigWorkArea, 0);
+            if (tray && gOrigWorkArea.bottom >= sh) {
+                RECT tr{};
+                if (GetWindowRect(tray, &tr) && tr.top > sh / 2 && tr.top < sh) {
+                    gOrigWorkArea = {0, 0, sw, tr.top};
+                }
+            }
+        }
+        HMONITOR primaryMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        if (tray && IsWindowVisible(tray)) ShowWindow(tray, SW_HIDE);
+        for (HWND h = FindWindowExW(nullptr, nullptr, L"Shell_SecondaryTrayWnd", nullptr); h;
+             h = FindWindowExW(nullptr, h, L"Shell_SecondaryTrayWnd", nullptr)) {
+            if (MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY) == primaryMon && IsWindowVisible(h))
+                ShowWindow(h, SW_HIDE);
+        }
+        InterlockedExchange(&gTaskbarHiddenFlag, 1);
+        // Expand work area to full height ONLY when user explicitly enables autohide.
+        // When autohide == 0, preserve Windows' native bottom 48px work-area strip so our
+        // full-width Teto Bottom Bar aligns pixel-flush against maximized windows with zero gap!
+        if (p.autohide) {
+            if (!InterlockedExchange(&gWorkAreaExpandedFlag, 1) && sw > 0 && sh > 0) {
+                RECT full{0, 0, sw, sh};
+                lastSelfWorkAreaAt = now();
+                SystemParametersInfoW(SPI_SETWORKAREA, 0, &full, SPIF_SENDCHANGE);
+                area = full;
+            }
+        } else if (InterlockedExchange(&gWorkAreaExpandedFlag, 0) && gOrigWorkArea.bottom > gOrigWorkArea.top) {
+            lastSelfWorkAreaAt = now();
+            SystemParametersInfoW(SPI_SETWORKAREA, 0, &gOrigWorkArea, SPIF_SENDCHANGE);
+            area = gOrigWorkArea;
+        }
+    } else {
+        restoreTaskbarWindows();
+    }
+}
+
+// Bottom-right corner "Show Desktop / Minimize All Windows" hot-sliver (matches classic Windows corner).
+struct ShowDeskCorner {
+    HWND hwnd = nullptr;
+    Surface surf;
+    bool hovered = false;
+    static constexpr int W = 14, H = 56;
+
+    void paint() {
+        if (!hwnd) return;
+        surf.reset(W, H);
+        if (!surf.bitmap) return;
+        {
+            C c(surf.bitmap.get(), 1.f, nullptr, 0, DOCK);
+            // Alpha=1 keeps the corner click-active while 100% invisible at rest; glows softly on hover.
+            c.box(0, 0, float(W), float(H), 0, 0x01000000);
+            if (hovered) {
+                c.box(float(W - 6), 8.f, 4.f, float(H - 16), 2.f, op(ac, 235));
+                c.radialGlow(float(W - 4), float(H) * 0.5f, 12.f, op(ac, 110));
+            }
+        }
+        surf.present(hwnd, sw - W, sh - H, DOCK);
+    }
+
+    void sync(bool want) {
+        if (testing || closing || !want) {
+            if (hwnd && IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
+            hovered = false;
+            return;
+        }
+        if (!hwnd) {
+            hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                   L"TetoDesk.Corner.1", L"", WS_POPUP, sw - W, sh - H, W, H, nullptr, nullptr,
+                                   inst, nullptr);
+            // Never set WDA_EXCLUDEFROMCAPTURE/WDA_MONITOR: DWM flags the desktop as protected content
+            // and triggers NVFBC_ERROR_PROTECTED_CONTENT, disabling NVIDIA Instant Replay / ShadowPlay.
+        }
+        if (hwnd) {
+            paint();
+            SetWindowPos(hwnd, HWND_TOPMOST, sw - W, sh - H, W, H, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        }
+    }
+
+    void destroy() {
+        hovered = false;
+        surf.reset();
+        if (hwnd && IsWindow(hwnd)) DestroyWindow(hwnd);
+        hwnd = nullptr;
+    }
+};
+inline ShowDeskCorner deskCorner;
+
+bool desktopIconsVisible() {
+    if (!defView || !IsWindow(defView)) return false;
+    HWND lv = FindWindowExW(defView, nullptr, L"SysListView32", nullptr);
+    return lv && IsWindowVisible(lv);
+}
+
+HWND ensureRaisedWorkerW(HWND prog) {
+    if (!prog || !IsWindow(prog)) return nullptr;
+    HWND ww = FindWindowExW(prog, nullptr, L"WorkerW", nullptr);
+    if (!ww) {
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(prog, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &res);
+        ww = FindWindowExW(prog, nullptr, L"WorkerW", nullptr);
+        if (!ww) {
+            SendMessageTimeoutW(prog, 0x052C, 0, 0, SMTO_NORMAL, 1000, &res);
+            ww = FindWindowExW(prog, nullptr, L"WorkerW", nullptr);
+        }
+    }
+    return ww;
+}
+
+void enforceZOrder() {
+    if (!p.desk || !wallRenderActive() || !desktop || !IsWindow(desktop)) return;
+    auto &wt = tiles[WALL];
+    if (!wt.visible || !wt.handle || !IsWindow(wt.handle)) return;
+    if (!raised) {
+        // Windows 10 / pre-24H2 Win11 sibling WorkerW: keep FX strictly above WALL inside WorkerW.
+        auto &ft = tiles[FX];
+        if (ft.visible && ft.handle && IsWindow(ft.handle) && GetParent(ft.handle) == desktop &&
+            GetParent(wt.handle) == desktop) {
+            if (GetTopWindow(desktop) != ft.handle)
+                SetWindowPos(ft.handle, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (GetWindow(ft.handle, GW_HWNDNEXT) != wt.handle)
+                SetWindowPos(wt.handle, ft.handle, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        return;
+    }
+    if (!defView || !IsWindow(defView)) return;
+
+    if (!workerW || !IsWindow(workerW)) workerW = ensureRaisedWorkerW(desktop);
+    bool iconsVis = desktopIconsVisible();
+    lastIconsVisible = iconsVis;
+    HWND wall = wt.handle;
+
+    auto isDesktopWidget = [&](HWND h) -> bool {
+        for (int k = 0; k < WALL; ++k)
+            if (tiles[k].handle == h && tiles[k].visible && GetParent(h) == desktop) return true;
+        return false;
+    };
+
+    if (!iconsVis) {
+        // Hidden desktop icons: place WALL directly ABOVE SHELLDLL_DefView and strictly BELOW all widgets.
+        // Because WALL has WS_EX_TRANSPARENT + HTTRANSPARENT, desktop right-clicks still reach SHELLDLL_DefView.
+        HWND lowestWidget = nullptr;
+        bool wallSeen = false, defSeen = false, widgetBelow = false;
+        for (HWND c = GetTopWindow(desktop); c; c = GetWindow(c, GW_HWNDNEXT)) {
+            if (c == wall)
+                wallSeen = true;
+            else if (c == defView)
+                defSeen = true;
+            else if (isDesktopWidget(c)) {
+                lowestWidget = c;
+                if (wallSeen || defSeen) widgetBelow = true;
+            }
+        }
+        if (widgetBelow) {
+            for (int k = 0; k < WALL; ++k) {
+                auto &t = tiles[k];
+                if (t.handle && t.visible && GetParent(t.handle) == desktop)
+                    SetWindowPos(t.handle, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            lowestWidget = nullptr;
+            for (HWND c = GetTopWindow(desktop); c; c = GetWindow(c, GW_HWNDNEXT))
+                if (isDesktopWidget(c)) lowestWidget = c;
+        }
+        bool wallAboveDef = false;
+        for (HWND c = GetTopWindow(desktop); c; c = GetWindow(c, GW_HWNDNEXT)) {
+            if (c == wall) {
+                wallAboveDef = true;
+                break;
+            }
+            if (c == defView) break;
+        }
+        bool ok = wallAboveDef &&
+                  (lowestWidget ? (GetWindow(lowestWidget, GW_HWNDNEXT) == wall) : (GetTopWindow(desktop) == wall));
+        if (!ok) {
+            SetWindowPos(wall, lowestWidget ? lowestWidget : HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    } else {
+        // Desktop icons visible: keep WALL strictly below SHELLDLL_DefView and above WorkerW.
+        if (GetWindow(defView, GW_HWNDNEXT) != wall) {
+            SetWindowPos(wall, defView, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (workerW && IsWindow(workerW)) {
+            bool workerAboveWall = false;
+            for (HWND c = GetTopWindow(desktop); c; c = GetWindow(c, GW_HWNDNEXT)) {
+                if (c == workerW) {
+                    workerAboveWall = true;
+                    break;
+                }
+                if (c == wall) break;
+            }
+            if (workerAboveWall)
+                SetWindowPos(workerW, wall, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+int chosenFx() {
+    return p.effect;
+}
+void useAction(int id, int kind = -1);
+void trayMenu(int k, int id = -1);
+void showStudio(int tab = -1);
+void finishShow();
+void hideStudio();
+void setTimerRate(int v);
+void drops(HDROP files, int from);
+void updateDesk(bool hard = false);
+
+void commitIfImmediate() {
+    if (!batchingDComp && compositor.ready && compositor.dirty) {
+        if (!compositor.commit() && compositor.isDeviceLost()) {
+            compositor.recover();
+            updateDesk(true);
+        }
+    }
+}
+
+void dropLayer(Tile &t) {
+    int k = t.kind;
+    if (k == ISLAND) islandOpenAt = 0;
+    if (k >= 0 && k < WALL) {
+        layerTargets[k].reset();
+        tileUseDComp[k] = false;
+        lastTileX[k] = lastTileY[k] = lastTileW[k] = lastTileH[k] = 0;
+    } else if (k == WALL) {
+        wallComp.reset();
+        wallUseDComp = false;
+        wallFading = false;
+        lastWallVideoSeq = 0;
+        fxBuf.reset();
+        tileUseDComp[WALL] = false;
+        lastTileX[WALL] = lastTileY[WALL] = lastTileW[WALL] = lastTileH[WALL] = 0;
+    } else if (k == FX) {
+        tileUseDComp[FX] = false;
+    }
+    HWND h = t.handle;
+    t.handle = nullptr;
+    t.visible = false;
+    t.s.reset();
+    t.last = 0;
+    t.b = Buttons{};
+    if (h && IsWindow(h)) DestroyWindow(h);
+    commitIfImmediate();
+}
+
+void freeTiles() {
+    bool prevBatch = batchingDComp;
+    batchingDComp = true;
+    for (int k = 0; k < NWIN; ++k) {
+        tiles[k].kind = k;
+        dropLayer(tiles[k]);
+    }
+    wallComp.reset();
+    fxBuf.reset();
+    wallUseDComp = false;
+    wallFading = false;
+    lastWallVideoSeq = 0;
+    desktop = defView = workerW = nullptr;
+    paintedBg = -1;
+    paintedPath.clear();
+    paintedVideoPath.clear();
+    raised = false;
+    wallFailed = false;
+    batchingDComp = prevBatch;
+    if (compositor.ready) compositor.commit();
+    if (closing || !p.desk || !p.dock || !p.hideTaskbar) syncTaskbar(true);
+    if (closing) {
+        videoMgr.shutdown();
+        compositor.shutdown();
+    }
+}
+
+bool findDesktop() {
+    HWND prog = FindWindowW(L"Progman", nullptr);
+    if (!prog) return false;
+    defView = FindWindowExW(prog, nullptr, L"SHELLDLL_DefView", nullptr);
+    if (defView && (GetWindowLongPtrW(prog, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)) {
+        // Windows 11 24H2 / 25H2 / 26H2 Raised Desktop: ensure child WorkerW is initialized via 0x052C
+        // so Explorer separates its wallpaper surface cleanly from SHELLDLL_DefView.
+        raised = true;
+        desktop = prog;
+        workerW = ensureRaisedWorkerW(prog);
+        lastIconsVisible = desktopIconsVisible();
+        return true;
+    }
+
+    // Legacy Windows 10 / pre-24H2 Windows 11 Explorer desktop with separate top-level WorkerW.
+    raised = false;
+    workerW = nullptr;
+    auto locateLegacy = [&]() -> bool {
+        for (HWND x = GetTopWindow(nullptr); x; x = GetWindow(x, GW_HWNDNEXT)) {
+            HWND view = FindWindowExW(x, nullptr, L"SHELLDLL_DefView", nullptr);
+            if (!view) continue;
+            HWND ww = FindWindowExW(nullptr, x, L"WorkerW", nullptr);
+            while (ww && !IsWindowVisible(ww))
+                ww = FindWindowExW(nullptr, ww, L"WorkerW", nullptr);
+            if (ww) {
+                desktop = ww;
+                defView = view;
+                workerW = ww;
+                return true;
+            }
+            break;
+        }
+        return false;
+    };
+
+    if (locateLegacy()) return true;
+    DWORD_PTR res = 0;
+    SendMessageTimeoutW(prog, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &res);
+    if (locateLegacy()) return true;
+    SendMessageTimeoutW(prog, 0x052C, 0, 0, SMTO_NORMAL, 1000, &res);
+    return locateLegacy();
+}
+
+void dimensions() {
+    initFonts();
+    if (!bridgeAttached) {
+        bridgeAttached = true;
+        attachVideoBridge();
+    }
+    if (!safetyHooksInstalled) {
+        safetyHooksInstalled = true;
+        atexit(restoreTaskbarWindows);
+        SetUnhandledExceptionFilter(taskbarCrashFilter);
+    }
+    sw = GetSystemMetrics(SM_CXSCREEN);
+    sh = GetSystemMetrics(SM_CYSCREEN);
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
+    dpi = GetDpiForSystem() / 96.f;
+    float maxUi = min((area.right - area.left - 24.f) / DW, (area.bottom - area.top - 24.f) / DH);
+    uiScale = clamp(max(dpi, sh / 1200.f), 0.5f, max(0.5f, maxUi));
+    float baseDs = max(dpi, sh / 1080.f);
+    ds = min(baseDs * p.scale * .01f, min(sw / 1110.f, sh / 650.f));
+    layoutDock();
+}
+
+Ticks volPollTime = 0;
+
+bool islandHasLiveLyric() {
+    if (testing || !p.lyrics || !song.playing || paused) return false;
+    wstring cur, nxt;
+    float fa = 1.f;
+    return lyrics::engine.activeLine(song.elapsed(), cur, nxt, fa);
+}
+
+int islandCollapsedCanvasW() {
+    if (testing) return widths[ISLAND];
+    return island2::state.collapsedCanvasW(now(), islandHasLiveLyric());
+}
+
+bool islandLarge() {
+    return expanded || (!motion.instant && motion.islandT > 0.001f);
+}
+
+void place(int k, Tile &a) {
+    a.kind = k;
+    if (k == WALL || k == FX) {
+        a.x = a.y = 0;
+        a.w = sw;
+        a.h = sh;
+        a.z = 1;
+        return;
+    }
+    int l = area.left, r = area.right, u = area.top, d = area.bottom;
+    float z = a.z = ds * p.size[k] * .01f;
+    bool exp = (k == ISLAND) && islandLarge();
+    int width = k == DOCK ? dockWidth() : exp ? ISLAND_EXP_W : (k == ISLAND ? islandCollapsedCanvasW() : widths[k]);
+    int height = exp ? ISLAND_EXP_H : heights[k];
+    if (width * z > r - l) z = a.z = float(r - l) / width;
+    int w = a.w = int(ceilf(width * z)), h = a.h = int(ceilf(height * z));
+    int x = l + int(30 * ds), y = u + int(92 * ds), right = r - int(30 * ds);
+    switch (k) {
+    case CLOCK:
+        x = right - w;
+        break;
+    case WEATHER:
+        break;
+    case GLOBE:
+        if (p.widgets & (1 << WEATHER)) x += int(ds * 224);
+        break;
+    case MUSIC:
+        y += int(ds * 172);
+        break;
+    case FACE:
+        x = right - w;
+        y += int(ds * 172);
+        break;
+    case SYSTEMINFO:
+        y += int(ds * 348);
+        break;
+    case WORLD:
+        y += int(ds * 488);
+        break;
+    case CALENDAR:
+        x = right - w;
+        y += int(ds * 400);
+        break;
+    case FOCUS:
+        x += int(ds * 340);
+        y += int(ds * 348);
+        break;
+    case NOTES:
+        x = right - int(ds * 336) - w;
+        y += int(ds * 400);
+        break;
+    case BARL:
+        x = l + int(16 * ds);
+        y = u + int(12 * ds);
+        break;
+    case BARR:
+        x = r - w - int(16 * ds);
+        y = u + int(12 * ds);
+        break;
+    case ISLAND:
+        x = (r + l - w) / 2;
+        y = u; // Flush to very top monitor bezel (area.top = 0), zero top gap.
+        break;
+    case DOCK: {
+        if (dockBarFill && !testing) {
+            x = 0;
+            w = a.w = sw;
+            y = sh - h;
+            break;
+        }
+        bool trayHidden = !testing && p.desk && p.dock && p.hideTaskbar;
+        int dockBottom = trayHidden ? (sh - int(4 * ds)) : d;
+        x = (r + l - w) / 2;
+        y = dockBottom - h;
+        break;
+    }
+    }
+    int maxBottom = (k == DOCK && !testing && p.desk && p.dock && p.hideTaskbar) ? sh : d;
+    if (p.px[k] >= 0 && k != DOCK) {
+        x = l + p.px[k] * (r - l) / 10000 - w / 2;
+        y = (k == ISLAND) ? u : (u + p.py[k] * (maxBottom - u) / 10000);
+    }
+    a.x = clamp(x, l, max(l, r - w));
+    a.y = (k == ISLAND) ? u : clamp(y, u, max(u, maxBottom - h));
+}
+
+bool layer(int k) {
+    Tile &t = tiles[k];
+    t.kind = k;
+    bool back = (k == WALL || k == FX);
+    bool top = (k == ISLAND && p.top) || (k == DOCK && p.dockTop);
+    HWND parent = (back || (!top && raised)) ? desktop : nullptr;
+    if (back && !desktop) return false;
+
+    // On Windows 11 24H2-26H2 (raised) and for desktop WALL, DirectComposition is mandatory:
+    // WS_CHILD|WS_EX_NOREDIRECTIONBITMAP without WS_CLIPSIBLINGS renders with full hardware alpha.
+    // Top-level WS_POPUP (topmost ISLAND or legacy non-raised widgets) uses WS_EX_LAYERED ULW for
+    // cross-process alpha hit-testing over arbitrary app windows.
+    bool wantDComp = (parent != nullptr) && !(back && wallDCompBroken) && (compositor.ready || compositor.init());
+
+    if (t.handle && (!IsWindow(t.handle) || GetParent(t.handle) != parent || tileUseDComp[k] != wantDComp))
+        dropLayer(t);
+
+    if (!t.handle) {
+        tileUseDComp[k] = wantDComp;
+        DWORD style = parent ? WS_CHILD : WS_POPUP; // Deliberately NO WS_CLIPSIBLINGS!
+        DWORD ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW |
+                   (wantDComp ? WS_EX_NOREDIRECTIONBITMAP : WS_EX_LAYERED) |
+                   (back ? WS_EX_TRANSPARENT : 0) |
+                   (top ? WS_EX_TOPMOST : 0);
+        int initW = max(1, t.w), initH = max(1, t.h);
+        POINT initPos{t.x, t.y};
+        if (parent) ScreenToClient(parent, &initPos);
+        t.handle = CreateWindowExW(ex, tileClass, L"Teto Desk", style,
+                                   initPos.x, initPos.y, initW, initH,
+                                   parent, nullptr, inst, &t);
+        if (!t.handle && wantDComp && !raised) {
+            // Windows 10 WorkerW fallback: retry classic WS_EX_LAYERED if NOREDIRECTIONBITMAP is rejected.
+            wantDComp = false;
+            tileUseDComp[k] = false;
+            if (back) wallDCompBroken = true;
+            ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED |
+                 (back ? WS_EX_TRANSPARENT : 0) | (top ? WS_EX_TOPMOST : 0);
+            t.handle = CreateWindowExW(ex, tileClass, L"Teto Desk", style,
+                                       initPos.x, initPos.y, initW, initH,
+                                       parent, nullptr, inst, &t);
+        }
+        if (!t.handle) {
+            tileUseDComp[k] = false;
+            return false;
+        }
+        if (k == DOCK) DragAcceptFiles(t.handle, TRUE);
+        if (!parent && !top)
+            SetWindowPos(t.handle, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    return true;
+}
+
+void pushLayer(Tile &t) {
+    if (!t.handle || !t.s.dc || !t.s.data) return;
+    int k = t.kind;
+    POINT pos{t.x, t.y};
+    HWND parent = GetParent(t.handle);
+    if (parent) ScreenToClient(parent, &pos);
+
+    if (tileUseDComp[k] && k >= 0 && k < WALL) {
+        HWND targetZ = parent ? HWND_TOP
+                              : ((k == ISLAND && p.top) || (k == DOCK && p.dockTop)
+                                     ? HWND_TOPMOST
+                                     : HWND_BOTTOM);
+        bool geomChanged = !t.visible || !IsWindowVisible(t.handle) ||
+                           lastTileX[k] != pos.x || lastTileY[k] != pos.y ||
+                           lastTileW[k] != t.w || lastTileH[k] != t.h;
+        if (geomChanged) {
+            UINT swp = SWP_NOACTIVATE | (!t.visible || !IsWindowVisible(t.handle) ? SWP_SHOWWINDOW : SWP_NOZORDER);
+            SetWindowPos(t.handle, targetZ, pos.x, pos.y, t.w, t.h, swp);
+            lastTileX[k] = pos.x;
+            lastTileY[k] = pos.y;
+            lastTileW[k] = t.w;
+            lastTileH[k] = t.h;
+            t.visible = true;
+        }
+        if (!layerTargets[k].presentBgra(t.handle, t.s.data, t.s.w, t.s.h, t.s.w * 4)) {
+            if (compositor.isDeviceLost() && compositor.recover()) {
+                layerTargets[k].presentBgra(t.handle, t.s.data, t.s.w, t.s.h, t.s.w * 4);
+            }
+        }
+        commitIfImmediate();
+    } else {
+        t.s.present(t.handle, pos.x, pos.y, k);
+        if (!t.visible || !IsWindowVisible(t.handle)) {
+            HWND targetZ = k >= WALL ? (raised ? defView : HWND_TOP)
+                           : parent  ? HWND_TOP
+                           : ((k == ISLAND && p.top) || (k == DOCK && p.dockTop))
+                               ? HWND_TOPMOST
+                               : HWND_BOTTOM;
+            SetWindowPos(t.handle, targetZ, pos.x, pos.y, t.w, t.h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            t.visible = true;
+        }
+    }
+    t.last = now();
+}
+
+void hideTile(Tile &t) {
+    if (!t.handle) return;
+    int k = t.kind;
+    if (t.visible) {
+        ShowWindow(t.handle, SW_HIDE);
+        t.visible = false;
+    }
+    if (k >= 0 && k < WALL && tileUseDComp[k]) {
+        layerTargets[k].reset();
+        commitIfImmediate();
+    }
+    t.s.reset();
+}
+
+void paintContents(C &c, int k, bool demo = false) {
+    if (k < COUNT)
+        widget(c, k, demo);
+    else if (k == ISLAND) {
+        bool big = demo ? expanded : islandLarge();
+        float t = demo ? (expanded ? 1.f : 0.f) : motion.islandT;
+        island(c, t, big ? ISLAND_EXP_W : (demo ? widths[ISLAND] : islandCollapsedCanvasW()), demo);
+    } else if (k == DOCK) {
+        dock(c, dockWidth(), heights[DOCK], demo);
+    } else if (k == BARL || k == BARR)
+        topBar(c, k);
+}
+
+void repaint(int k) {
+    if (k < 0 || k >= WALL) return;
+    Tile &t = tiles[k];
+    if (!t.handle) return;
+    if (dragging != t.handle) place(k, t);
+    t.s.reset(t.w, t.h);
+    if (!t.s.bitmap) return;
+    {
+        C c(t.s.bitmap.get(), t.z, &t.b, 0, k);
+        paintContents(c, k);
+    }
+    pushLayer(t);
+}
+
+bool inTile(Tile &t, POINT v, int grow = 0) {
+    return t.visible && v.x >= t.x - grow && v.x < t.x + t.w + grow && v.y >= t.y - grow &&
+           v.y < t.y + t.h + grow;
+}
+
+bool isEnabled(int k) {
+    if (!p.desk) return false;
+    if (zenMode) {
+        if (k == ISLAND) return p.island != 0;
+        if (k == DOCK) return p.dock != 0;
+        return (k == WALL || k == FX) ? wallRenderActive() : false;
+    }
+    if (k < COUNT) return (p.widgets & (1 << k)) != 0;
+    if (k == DOCK) return p.dock;
+    if (k == ISLAND) return p.island;
+    if (k == BARR || k == BARL) return p.bar;
+    return wallRenderActive();
+}
+
+bool sparse() {
+    return p.effect == 1 || p.effect == 2;
+}
+
+void showWallWindow(Tile &t) {
+    POINT pos{t.x, t.y};
+    if (HWND parent = GetParent(t.handle)) ScreenToClient(parent, &pos);
+    HWND zTarget = raised ? (desktopIconsVisible() ? defView : HWND_TOP) : HWND_TOP;
+    bool needPos = !t.visible || !IsWindowVisible(t.handle) ||
+                   lastTileX[WALL] != pos.x || lastTileY[WALL] != pos.y ||
+                   lastTileW[WALL] != t.w || lastTileH[WALL] != t.h;
+    if (needPos) {
+        SetWindowPos(t.handle, zTarget, pos.x, pos.y, t.w, t.h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        lastTileX[WALL] = pos.x;
+        lastTileY[WALL] = pos.y;
+        lastTileW[WALL] = t.w;
+        lastTileH[WALL] = t.h;
+        t.visible = true;
+    }
+    enforceZOrder();
+}
+
+void uploadStaticWallToDComp(Tile &t, Bitmap *bmp) {
+    if (!bmp) return;
+    int bw = int(bmp->GetWidth()), bh = int(bmp->GetHeight());
+    if (bw <= 0 || bh <= 0) return;
+    BitmapData bd{};
+    Rect rc(0, 0, bw, bh);
+    if (bmp->LockBits(&rc, ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Ok) {
+        wallComp.presentMediaBgra(t.handle, static_cast<const uint8_t *>(bd.Scan0), bw, bh, int(bd.Stride),
+                                  sw, sh);
+        bmp->UnlockBits(&bd);
+    }
+}
+
+void setWall(bool backing = false) {
+    if (!wallRenderActive() || !desktop) {
+        dropLayer(tiles[WALL]);
+        dropLayer(tiles[FX]);
+        videoMgr.desk.close();
+        paintedBg = -1;
+        paintedPath.clear();
+        paintedVideoPath.clear();
+        return;
+    }
+    auto &t = tiles[WALL];
+    wstring curVidPath = videoMgr.resolveSlotPath(p.bg);
+    bool sameTheme = t.visible && IsWindow(t.handle) && paintedBg == p.bg &&
+                     (p.bg != 3 || paintedPath == p.custom) && paintedVideoPath == curVidPath &&
+                     t.w == sw && t.h == sh;
+    if (sameTheme && (!backing || t.s.dc || wallUseDComp)) return;
+
+    bool wantCrossfade = t.visible && IsWindow(t.handle) && wallUseDComp && paintedBg != -1 &&
+                         (paintedBg != p.bg || (p.bg == 3 && paintedPath != p.custom) ||
+                          paintedVideoPath != curVidPath);
+
+    dropLayer(tiles[FX]);
+    place(WALL, t);
+    if (!layer(WALL)) {
+        wallFailed = true;
+        return;
+    }
+
+    wallUseDComp = tileUseDComp[WALL];
+    if (wallUseDComp) {
+        showWallWindow(t);
+        bool bound = wallComp.bind(t.handle, sw, sh);
+        if (!bound && compositor.isDeviceLost() && compositor.recover()) {
+            bound = wallComp.bind(t.handle, sw, sh);
+        }
+        if (!bound && !raised) {
+            // Windows 10 cross-process WorkerW rejected DComp target -> fall back cleanly to ULW + live CPU video.
+            wallDCompBroken = true;
+            dropLayer(t);
+            place(WALL, t);
+            if (!layer(WALL)) {
+                wallFailed = true;
+                return;
+            }
+            wallUseDComp = tileUseDComp[WALL];
+        }
+    }
+
+    if (wallUseDComp) {
+        if (wantCrossfade) {
+            wallComp.beginCrossfade();
+            wallFadeStart = now();
+            wallFading = true;
+        }
+
+        lastWallVideoSeq = 0;
+        bool hasVid = !curVidPath.empty();
+        if (hasVid) {
+            // Upload cached poster frame immediately so theme switches never flash black while frame 0 decodes.
+            Bitmap *poster = videoMgr.posterFrame(p.bg);
+            if (!poster && p.bg < 3) {
+                auto fallback = artwork(p.bg, max(sw, sh));
+                if (fallback) uploadStaticWallToDComp(t, fallback.get());
+            } else if (poster) {
+                uploadStaticWallToDComp(t, poster);
+            }
+            // Start/switch desktop live video player right away.
+            bool pauseNow = paused || locked || showWnd || (p.eco && deskCovered);
+            videoMgr.desk.setMaxFps(p.fps);
+            videoMgr.desk.open(curVidPath, true, pauseNow);
+        } else {
+            videoMgr.desk.close();
+            auto b = artwork(p.bg, max(sw, sh));
+            if (!b) {
+                notify(L"Не удалось прочитать обои — показываю первую тему");
+                p.bg = 0;
+                curVidPath = videoMgr.resolveSlotPath(0);
+                b = artwork(0, max(sw, sh));
+            }
+            if (!b) {
+                dropLayer(t);
+                return;
+            }
+            uploadStaticWallToDComp(t, b.get());
+        }
+        t.s.reset(); // VRAM holds the surface; release CPU DIB immediately!
+        t.last = now();
+        commitIfImmediate();
+    } else {
+        // Non-DComp ULW/CPU fallback (e.g. Windows 10 WorkerW without child DComp): supports BOTH live video/GIF & static art!
+        lastWallVideoSeq = 0;
+        bool hasVid = !curVidPath.empty();
+        if (hasVid) {
+            Bitmap *poster = videoMgr.posterFrame(p.bg);
+            Pic fallback;
+            if (!poster && p.bg < 3) fallback = artwork(p.bg, max(sw, sh));
+            Bitmap *initBmp = poster ? poster : fallback.get();
+            t.s.reset(sw, sh);
+            if (t.s.bitmap) {
+                C c(t.s.bitmap.get(), 1, nullptr, ink, WALL);
+                if (initBmp) c.img(initBmp, 0, 0, float(sw), float(sh));
+            }
+            pushLayer(t);
+            bool pauseNow = paused || locked || showWnd || (p.eco && deskCovered);
+            videoMgr.desk.setMaxFps(p.fps);
+            videoMgr.desk.open(curVidPath, false, pauseNow);
+        } else {
+            videoMgr.desk.close();
+            auto b = artwork(p.bg, max(sw, sh));
+            if (!b) {
+                notify(L"Не удалось прочитать обои — показываю первую тему");
+                p.bg = 0;
+                curVidPath = videoMgr.resolveSlotPath(0);
+                b = artwork(0, max(sw, sh));
+            }
+            t.s.reset(sw, sh);
+            if (!b || !t.s.bitmap) {
+                dropLayer(t);
+                return;
+            }
+            {
+                C c(t.s.bitmap.get(), 1, nullptr, ink, WALL);
+                c.img(b.get(), 0, 0, float(sw), float(sh));
+            }
+            pushLayer(t);
+            if (!sparse() && !backing) t.s.reset();
+        }
+    }
+
+    paintedBg = p.bg;
+    paintedPath = p.custom;
+    paintedVideoPath = curVidPath;
+    particlesShown = false;
+}
+
+void drawEffect() {
+    if (!wallRenderActive() || !p.effect || !tiles[WALL].visible) {
+        if (wallUseDComp) {
+            wallComp.clearFx();
+            fxBuf.reset();
+            commitIfImmediate();
+        } else {
+            dropLayer(tiles[FX]);
+        }
+        return;
+    }
+
+    if (wallUseDComp) {
+        // Render ambient FX onto premultiplied overlay visual directly on top of live video or static art!
+        float cap = min(1.f, 1920.f / float(max(sw, sh)));
+        int fw = max(1, int(lroundf(sw * cap))), fh = max(1, int(lroundf(sh * cap)));
+        fxBuf.reset(fw, fh);
+        if (!fxBuf.bitmap || !fxBuf.data) return;
+        {
+            C c(fxBuf.bitmap.get(), 1, nullptr, 0, FX);
+            ambient(c, p.effect, 0, 0, fw, fh, phase(), !p.audio);
+        }
+        wallComp.presentFxBgra(tiles[WALL].handle, fxBuf.data, fw, fh, fw * 4, sw, sh);
+        commitIfImmediate();
+        particlesShown = true;
+        return;
+    }
+
+    // Legacy non-DComp fallback (use separate FX layer when live video is active so video frames never clobber particles)
+    if (sparse() && !videoMgr.hasVideo(p.bg)) {
+        auto &w = tiles[WALL];
+        if (!w.s.dc) setWall(true);
+        if (!w.s.dc) return;
+        Backing dirty(&w.s);
+        {
+            C c(w.s.bitmap.get(), 1, nullptr, 1, WALL);
+            ambient(c, p.effect, 0, 0, sw, sh, phase(), false, &dirty);
+        }
+        pushLayer(w);
+        GdiFlush();
+        dirty.restore();
+        particlesShown = true;
+        return;
+    }
+    auto &t = tiles[FX];
+    place(FX, t);
+    if (!layer(FX)) return;
+    t.s.reset(sw, sh);
+    if (!t.s.bitmap) return;
+    {
+        C c(t.s.bitmap.get(), 1, nullptr, 0, FX);
+        ambient(c, p.effect, 0, 0, sw, sh, phase(), !p.audio);
+    }
+    pushLayer(t);
+    enforceZOrder();
+}
+
+// Win+D can give Progman QUNS_BUSY even with every application minimized.
+// Only an actual fullscreen window or an explicit D3D/presentation signal should hide the panels.
+bool fullscreenForPanels(QUERY_USER_NOTIFICATION_STATE state, bool desktopFocused, bool fullscreenWindow) {
+    if (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE) return true;
+    return !desktopFocused && fullscreenWindow;
+}
+
+bool desktopSurface(HWND h, HWND root, HWND shell) {
+    if (!h) return false;
+    if (h == root || h == desktop || h == shell || h == workerW) return true;
+    wchar_t cls[64]{};
+    GetClassNameW(h, cls, 64);
+    return !wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW");
+}
+
+void checkForeground() {
+    HWND active = GetForegroundWindow();
+    DWORD pid = 0;
+    GetWindowThreadProcessId(active, &pid);
+    DWORD myPid = GetCurrentProcessId();
+    auto root = defView ? GetAncestor(defView, GA_ROOT) : nullptr;
+    HWND shell = GetShellWindow();
+    bool onDesktop = desktopSurface(active, root, shell);
+    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (!testing && FAILED(SHQueryUserNotificationState(&state))) state = QUNS_ACCEPTS_NOTIFICATIONS;
+
+    // Keep detecting a fullscreen window behind a game overlay. Maximized windows
+    // still affect wallpaper power saving and the Dock layout independently.
+    struct ScanCtx {
+        DWORD myPid;
+        HWND root, desk, shell, active;
+        int dockZoneTop;
+        bool anyFullscreen = false;
+        bool anyCovered = false;
+        bool anyDockOverlap = false;
+    } scan{myPid, root, desktop, shell, active, sh - int(72 * ds)};
+
+    EnumWindows(
+        [](HWND h, LPARAM lp) -> BOOL {
+            auto &s = *(ScanCtx *)lp;
+            if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
+            if (h == s.root || h == s.desk || h == s.shell) return TRUE;
+            DWORD wpid = 0;
+            GetWindowThreadProcessId(h, &wpid);
+            if (wpid == s.myPid) return TRUE;
+            LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) return TRUE;
+            DWORD cloaked = 0;
+            if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
+                return TRUE;
+            wchar_t cls[64]{};
+            GetClassNameW(h, cls, 64);
+            if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd") ||
+                !wcscmp(cls, L"Shell_SecondaryTrayWnd") || !wcscmp(cls, L"Windows.UI.Core.CoreWindow") ||
+                !wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") ||
+                !wcscmp(cls, L"NotifyIconOverflowWindow"))
+                return TRUE;
+            RECT wr{};
+            if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr))))
+                GetWindowRect(h, &wr);
+            if (wr.right - wr.left < 120 || wr.bottom - wr.top < 80) return TRUE;
+            LONG_PTR st = GetWindowLongPtrW(h, GWL_STYLE);
+            bool full = wr.left <= 0 && wr.top <= 0 && wr.right >= sw && wr.bottom >= sh;
+            if (full && !(st & (WS_CAPTION | WS_THICKFRAME))) {
+                s.anyFullscreen = true;
+            } else if (full && h == s.active && !IsZoomed(h)) {
+                // Some F11 players keep frame style bits even with a monitor-sized client.
+                RECT client{};
+                POINT origin{};
+                if (GetClientRect(h, &client) && ClientToScreen(h, &origin) && origin.x <= 0 && origin.y <= 0 &&
+                    origin.x + client.right >= sw && origin.y + client.bottom >= sh)
+                    s.anyFullscreen = true;
+            }
+            bool cov = wr.left <= area.left + 3 && wr.top <= area.top + 3 && wr.right >= area.right - 3 &&
+                       wr.bottom >= area.bottom - 3;
+            if (cov) s.anyCovered = true;
+            if (cov || IsZoomed(h) || (wr.bottom >= s.dockZoneTop && wr.right > sw / 4 && wr.left < sw * 3 / 4))
+                s.anyDockOverlap = true;
+            return TRUE;
+        },
+        (LPARAM)&scan);
+
+    game = !testing && fullscreenForPanels(state, onDesktop, scan.anyFullscreen);
+    deskCovered = locked || scan.anyCovered || game;
+    dockOverlapped = scan.anyDockOverlap || game;
+
+    wchar_t activeCls[64]{};
+    if (active) GetClassNameW(active, activeCls, 64);
+    bool isTrayPopup = !wcscmp(activeCls, L"Shell_TrayWnd") ||
+                       !wcscmp(activeCls, L"TopLevelWindowForOverflowXamlIsland") ||
+                       !wcscmp(activeCls, L"NotifyIconOverflowWindow") ||
+                       !wcscmp(activeCls, L"TetoDesk.TrayFlyout.1") ||
+                       !wcscmp(activeCls, L"TetoDesk.TrayCtx.1") ||
+                       !wcscmp(activeCls, L"TetoDesk.WinPeek.1");
+    if (isTrayPopup) {
+        // Keep current app label when interacting with the Windows tray or Teto tray flyout.
+    } else if (active && pid != myPid && !onDesktop) {
+        if (p.desk && (p.bar || p.dock)) {
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (process) {
+                wchar_t file[1024]{};
+                DWORD n = 1024;
+                if (QueryFullProcessImageNameW(process, 0, file, &n)) foreName = baseName(file);
+                CloseHandle(process);
+            }
+        }
+    } else {
+        foreName = active == mainWnd ? L"Teto Desk" : L"Рабочий стол";
+    }
+}
+
+void updateDesk(bool hard) {
+    dimensions();
+    bool prevBatch = batchingDComp;
+    batchingDComp = true;
+
+    if (hard) {
+        freeTiles();
+        wallDCompBroken = false;
+    }
+    if (!p.desk) {
+        freeTiles();
+        syncTaskbar(true);
+        videoMgr.desk.close();
+        expanded = false;
+        motion.snapIsland(false);
+        batchingDComp = prevBatch;
+        return;
+    }
+    syncTaskbar(false);
+    if (!desktop || !IsWindow(desktop) || !IsWindow(defView)) {
+        if (!findDesktop() && !wallFailed) {
+            wallFailed = true;
+            notify(L"Слой обоев недоступен — виджеты работают отдельно");
+        }
+    }
+    if (!wallUseDComp && !sparse() && particlesShown) {
+        paintedBg = -1;
+        particlesShown = false;
+    }
+    if (!wallUseDComp && sparse()) dropLayer(tiles[FX]);
+
+    setWall();
+    for (int k = 0; k < WALL; k++) {
+        auto &t = tiles[k];
+        place(k, t);
+        if (!isEnabled(k)) {
+            dropLayer(t);
+            continue;
+        }
+        if (!layer(k)) continue;
+        if ((k == DOCK && p.dockTop && (game || showWnd || locked)) ||
+            (k == DOCK && p.autohide && hiddenDock && motion.dockHideT >= 0.995f) ||
+            (k == ISLAND && p.top && (game || showWnd || locked)))
+            hideTile(t);
+        else
+            repaint(k);
+    }
+    enforceZOrder();
+    if (!p.effect || !wallRenderActive()) {
+        if (wallUseDComp) {
+            wallComp.clearFx();
+            fxBuf.reset();
+        } else {
+            dropLayer(tiles[FX]);
+        }
+    } else if (!deskCovered && !showWnd) {
+        drawEffect();
+    }
+
+    batchingDComp = prevBatch;
+    if (compositor.ready) {
+        if (!compositor.commit() && compositor.isDeviceLost() && !hard) {
+            compositor.recover();
+            updateDesk(true);
+        }
+    }
+}
+
+void revealIsland() {
+    // Teto Desk 2.0 renders Dynamic Island morphing via MotionEngine::islandT per-pixel alpha
+    // inside a clean hardware-composited canvas — no jagged SetWindowRgn clipping!
+    islandOpenAt = 0;
+}
+
+void islandSize(bool open) {
+    if (!p.island || !p.desk) return;
+    expanded = open;
+    entered = leaving = 0;
+    if (!open) pinnedIsland = false;
+    auto &t = tiles[ISLAND];
+    t.b = Buttons{};
+    if (testing && motion.instant)
+        motion.snapIsland(open);
+    else
+        motion.setIsland(open);
+    place(ISLAND, t);
+    repaint(ISLAND);
+    if (t.handle)
+        SetWindowPos(t.handle, p.top ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0,
+                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+    setTimerRate(16);
+}
+
+bool dockUpdatePending = false;
+void receiveDock() {
+    // Keep menu selections and pointer capture bound to their original targets.
+    if (modal || dragging || studioButtons.down >= 0) return;
+    dockUpdatePending = false;
+    auto next = taskbar::tracker.take();
+    if (!next) return;
+    pins.swap(next->pins);
+    openApps.swap(next->open);
+    wpePath.swap(next->wallpaper);
+    layoutDock(&next->pins, &next->open);
+    motion.dockNeedsPaint = true;
+    if (IsWindowVisible(mainWnd) && (page == 0 || page == 3 || page == 6))
+        InvalidateRect(mainWnd, nullptr, FALSE);
+    setTimerRate(16);
+}
+
+Ticks peekHoverAt = 0;
+wstring peekHoverKey;
+Ticks peekLeaveAt = 0;
+
+void updateWinPeekHover(Ticks n, POINT pt, Tile &d) {
+    if (testing || closing || modal || dragging || motion.dockReordering || systray::isAnyOpen() ||
+        !p.desk || !p.dock || !d.visible || game || showWnd || locked) {
+        peekHoverAt = 0;
+        peekHoverKey.clear();
+        peekLeaveAt = 0;
+        if (winPeek.visible) winPeek.hide();
+        return;
+    }
+
+    int hotId = d.b.hot;
+    const DockApp *hotApp = (hotId >= 0 && inTile(d, pt, 2)) ? dockApp(hotId) : nullptr;
+    if (hotApp && !hotApp->windows.empty()) {
+        int slIdx = motion.rail.index(hotId);
+        if (slIdx >= 0 && slIdx < motion.rail.count) {
+            float centre = dockWidth() * .5f;
+            float sx = centre + motion.rail.slots[slIdx].x + motion.rail.slots[slIdx].reorderOffset;
+            float zScale = max(0.25f, d.z);
+            bool barMode = dockBarFill && !testing;
+            float rawBar = (sh > area.bottom && sh - area.bottom >= 24) ? float(sh - area.bottom) / zScale : 38.f;
+            float barH = barMode ? clamp(rawBar, 36.f, 48.f) : 60.f;
+            float capTop = barMode ? (float(heights[DOCK]) - barH) : (float(heights[DOCK]) - 64.f);
+            int ax = d.x + int(roundf(sx * d.z));
+            int ay = d.y + int(roundf(capTop * d.z));
+            int halfW = int(ceilf(DockLayout::STEP * .5f * d.z)) + 4;
+            RECT iconRc{ax - halfW, ay - 6, ax + halfW, d.y + d.h};
+
+            peekLeaveAt = 0;
+            if (winPeek.visible && winPeek.appKey == hotApp->key) {
+                winPeek.iconRect = iconRc;
+                winPeek.syncIfOpen(*hotApp);
+                return;
+            }
+            if (winPeek.visible && winPeek.appKey != hotApp->key) {
+                peekHoverKey = hotApp->key;
+                peekHoverAt = n;
+                winPeek.show(*hotApp, ax, ay, iconRc);
+                return;
+            }
+            if (peekHoverKey != hotApp->key) {
+                peekHoverKey = hotApp->key;
+                peekHoverAt = n;
+            } else if (peekHoverAt && n >= peekHoverAt + 140) {
+                winPeek.show(*hotApp, ax, ay, iconRc);
+            }
+            return;
+        }
+    }
+
+    peekHoverAt = 0;
+    peekHoverKey.clear();
+    if (!winPeek.visible) return;
+
+    // Keep popup alive while cursor sits inside WinPeek OR crosses the vertical bridge between icon and popup.
+    const RECT &pr = winPeek.screenRect;
+    const RECT &ir = winPeek.iconRect;
+    bool inPopup = pt.x >= pr.left - 8 && pt.x <= pr.right + 8 && pt.y >= pr.top - 8 && pt.y <= pr.bottom + 8;
+    bool inBridge = pt.x >= min(pr.left, ir.left) - 10 && pt.x <= max(pr.right, ir.right) + 10 &&
+                    pt.y >= pr.bottom - 4 && pt.y <= ir.bottom + 4;
+    if (inPopup || inBridge) {
+        peekLeaveAt = 0;
+        // Refresh live window list if anything opened/closed while inspecting.
+        for (const auto *grp : {&pins, &openApps})
+            for (const auto &a : *grp)
+                if (a.key == winPeek.appKey) {
+                    winPeek.syncIfOpen(a);
+                    return;
+                }
+        return;
+    }
+    if (!peekLeaveAt) peekLeaveAt = n;
+    else if (n >= peekLeaveAt + 220) {
+        peekLeaveAt = 0;
+        winPeek.hide();
+    }
+}
+
+void tick() {
+    if (dockUpdatePending) receiveDock();
+    Ticks n = now();
+    bool studioOn = IsWindowVisible(mainWnd) && !IsIconic(mainWnd);
+
+    bool prevBatch = batchingDComp;
+    batchingDComp = true;
+
+    if (n >= nextCheck) {
+        nextCheck = n + 560;
+        if (p.desk && desktop && (!IsWindow(desktop) || !IsWindow(defView))) updateDesk(true);
+        if (p.desk && !desktop && findDesktop()) updateDesk(false);
+        if (p.desk && wallRenderActive() && desktop && defView) {
+            if (raised) {
+                bool iconsNow = desktopIconsVisible();
+                if (iconsNow != lastIconsVisible || (iconsNow && (!workerW || !IsWindow(workerW))))
+                    enforceZOrder();
+                else
+                    enforceZOrder();
+            } else {
+                enforceZOrder();
+            }
+        }
+        syncTaskbar(false);
+        checkForeground();
+        deskCorner.sync(p.desk && p.dock && !dockBarFill && !game && !showWnd && !locked);
+        for (int k : {ISLAND, DOCK}) {
+            if (!isEnabled(k) || !(k == ISLAND ? p.top : p.dockTop)) continue;
+            auto &t = tiles[k];
+            if (game || showWnd || locked) {
+                if (t.visible) hideTile(t);
+                continue;
+            }
+            // The shell can hide a popup independently of our cached visibility.
+            if (t.visible && !IsWindowVisible(t.handle)) t.visible = false;
+            if (!t.visible && k == ISLAND) repaint(ISLAND);
+            // Dock reveal stays in the normal auto-hide / batched paint path below.
+        }
+        bool media = (p.desk && (!p.eco || !deskCovered || p.top) && (p.island || (p.widgets & 6))) ||
+                     (studioOn && page == 4) || showType == 1;
+        mediaDemand(media && !locked);
+    }
+
+    if (focusEnd && n >= focusEnd) {
+        focusEnd = 0;
+        remaining = 0;
+        focusAutoPaused = false;
+        if (p.osd) island2::state.showFocus(L"Сеанс фокуса завершён!");
+        NOTIFYICONDATAW ni{sizeof(ni)};
+        ni.hWnd = mainWnd;
+        ni.uID = 1;
+        ni.uFlags = NIF_INFO;
+        wcscpy(ni.szInfoTitle, L"Teto Desk");
+        wcscpy(ni.szInfo, L"Сеанс фокуса завершён. Пора отдохнуть");
+        Shell_NotifyIconW(NIM_MODIFY, &ni);
+    }
+
+    bool active = (p.desk && !locked && !showWnd && !(p.eco && deskCovered));
+    bool animate = active && !paused;
+    bool live = studioOn && (page == 1 || page == 4) && !showWnd && !(p.eco && deskCovered);
+    bool full = showType == 1;
+    bool listen = p.audio && !paused && !locked &&
+                  (full || (live && (page == 4 || p.effect == 5)) ||
+                   (active && (p.island || p.dock || (p.widgets & 6) || (wallRenderActive() && p.effect == 5))) ||
+                   (expanded && p.top && !game));
+
+    // Synchronize Media Foundation / WIC GIF live video players for desktop (Win10 + Win11) and Studio/Stage previews
+    bool deskVideoWant = wallRenderActive() && tiles[WALL].visible && videoMgr.hasVideo(p.bg);
+    bool stageNeedsVideo = showWnd && showType == 1 && stageWall && videoMgr.hasVideo(choice);
+    bool studioNeedsVideo = studioOn && (page == 0 || page == 1) && !(p.eco && deskCovered) && videoMgr.hasVideo(choice);
+    bool previewVideoWant = stageNeedsVideo || studioNeedsVideo;
+    bool deskVideoPaused = paused || locked || !active;
+    bool previewVideoPaused = paused || locked;
+    videoMgr.sync(deskVideoWant, p.bg, deskVideoPaused, previewVideoWant, choice, previewVideoPaused, wallUseDComp);
+
+    // Present new decoded live video/GIF frame to desktop wallpaper (zero-copy GPU DComp OR Win10 CPU ULW fallback)
+    bool wallUpdated = false;
+    if (deskVideoWant && !locked && !showWnd && (!p.eco || !deskCovered || lastWallVideoSeq == 0)) {
+        if (wallUseDComp) {
+            if (videoMgr.desk.presentTo(wallComp, tiles[WALL].handle, sw, sh, lastWallVideoSeq)) {
+                wallUpdated = true;
+                tiles[WALL].last = n;
+            }
+        } else {
+            tiles[WALL].s.reset(sw, sh);
+            if (tiles[WALL].s.data && videoMgr.desk.presentToSurface(tiles[WALL].s, lastWallVideoSeq)) {
+                pushLayer(tiles[WALL]);
+                wallUpdated = true;
+                tiles[WALL].last = n;
+            }
+        }
+    }
+
+    // Advance smooth wallpaper crossfade on theme/video switch (320ms cubic-bezier ease-out)
+    if (wallFading && wallUseDComp && tiles[WALL].visible) {
+        float t = MotionEngine::easeOut(clamp(float(n - wallFadeStart) / 320.f, 0.f, 1.f));
+        wallComp.setCrossfade(t);
+        if (t >= 0.998f) wallFading = false;
+        wallUpdated = true;
+    }
+
+    // Track preview video frames for fullscreen Stage (Studio invalidation is also handled in Events.hpp)
+    bool previewFrameReady = false;
+    if (previewVideoWant && !paused) {
+        wstring vp = videoMgr.resolveSlotPath(choice);
+        uint64_t seq = (videoMgr.desk.isOpen() && videoMgr.desk.path == vp)
+                           ? videoMgr.desk.frameSeq.load()
+                           : videoMgr.uiPreview.frameSeq.load();
+        if (seq != lastPreviewVideoSeq) {
+            lastPreviewVideoSeq = seq;
+            previewFrameReady = true;
+        }
+    }
+
+    int frame = max(16, 1000 / clamp(p.fps, 15, 60));
+    bool due = n >= imageTime;
+    if (due || (!listen && sound.cap)) {
+        if (due) imageTime = n + frame;
+        sound.step(listen);
+    }
+
+    if (n >= slowTime) {
+        slowTime = n + 1000;
+        if (studioOn || (active && ((p.widgets & (1 << SYSTEMINFO)) || p.bar || p.dock)) || dockBarFill)
+            load.read();
+        if (dockBarFill && tiles[DOCK].visible) motion.dockNeedsPaint = true;
+        if (active || expanded || live || (p.desk && p.island && p.top && !game && !locked)) sound.levels();
+        if (studioOn && !(p.eco && deskCovered)) InvalidateRect(mainWnd, nullptr, FALSE);
+        if (isEnabled(WEATHER)) askWeather();
+        if (p.focusAutoPause && p.focusIdleMin > 0 && focusEnd && !locked && !testing) {
+            LASTINPUTINFO lii{sizeof(lii)};
+            if (GetLastInputInfo(&lii)) {
+                DWORD idleMs = GetTickCount() - lii.dwTime;
+                if (idleMs >= DWORD(p.focusIdleMin) * 60000u) {
+                    remaining = focusLeft();
+                    focusEnd = 0;
+                    focusAutoPaused = true;
+                    if (p.osd) island2::state.showFocus(L"Фокус на паузе (простой)");
+                    if (isEnabled(FOCUS)) repaint(FOCUS);
+                    if (isEnabled(ISLAND)) repaint(ISLAND);
+                }
+            }
+        }
+    }
+    if ((live && due && !paused) || (studioNeedsVideo && previewFrameReady))
+        InvalidateRect(mainWnd, nullptr, FALSE);
+
+    if (showWnd) {
+        batchingDComp = prevBatch;
+        if (compositor.ready && compositor.dirty) compositor.commit();
+        if ((due && (!paused || now() < showHint + 1200)) || (stageNeedsVideo && previewFrameReady) || showType != 1)
+            InvalidateRect(showWnd, nullptr, FALSE);
+        setTimerRate((showType == 1 && !paused) ? min(16, frame) : 32);
+        return;
+    }
+
+    // Fast 180ms volume poll when Island OSD is enabled so hardware volume keys pop instantly
+    if (n >= volPollTime && p.desk && p.island && p.osd && !game && !locked && !showWnd) {
+        volPollTime = n + 180;
+        sound.levels();
+    }
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    bool dockAnimating = false;
+    bool islandMorphing = false;
+    bool hasLiveLyric = islandHasLiveLyric();
+    bool island2Live = p.desk && p.island && island2::state.step(n, game || showWnd || locked, hasLiveLyric);
+
+    if (p.desk) {
+        Tile &is = tiles[ISLAND], &d = tiles[DOCK];
+        if (is.visible && !modal && !dragging) {
+            bool over = false;
+            if (p.top) {
+                if (expanded) {
+                    // Topmost Island covers its card + 12px transparent gap + floating pill;
+                    // keeping hover alive across the gap lets the cursor reach the tab pill cleanly
+                    // while ULW_ALPHA alpha=0 still passes clicks through the gap.
+                    over = inTile(is, pt, 8);
+                } else {
+                    int bezelH = max(38, int(ceilf(heights[ISLAND] * is.z)) + 4);
+                    bool overBezel = pt.y >= area.top && pt.y <= area.top + bezelH &&
+                                     pt.x >= is.x - 10 && pt.x < is.x + is.w + 10;
+                    over = overBezel || (inTile(is, pt, 0) && WindowFromPoint(pt) == is.handle);
+                    if (over && !entered) entered = n;
+                }
+            } else {
+                HWND wp = WindowFromPoint(pt);
+                over = expanded
+                           ? (inTile(is, pt, 8) && (wp == is.handle || wp == defView || wp == desktop))
+                           : (inTile(is, pt, 0) && wp == is.handle);
+            }
+            if (over && !expanded && p.hover && entered && n - entered > 180) islandSize(true);
+            if (!over) {
+                entered = 0;
+                if (expanded && !pinnedIsland) {
+                    if (!leaving)
+                        leaving = n;
+                    else if (n - leaving > 620)
+                        islandSize(false);
+                }
+            } else
+                leaving = 0;
+        }
+
+        // Sync collapsed ISLAND canvas width cleanly (216 normal <-> 356 when OSD or Live Lyrics active)
+        if (is.visible && !expanded && motion.islandT <= 0.001f) {
+            int wantW = int(ceilf(islandCollapsedCanvasW() * is.z));
+            if (abs(is.w - wantW) > 4) repaint(ISLAND);
+        }
+        islandMorphing = (!motion.instant && motion.islandT > 0.001f && motion.islandT < 0.999f);
+        if (is.visible && island2Live && dragging != is.handle) repaint(ISLAND);
+
+        bool revealDock = false;
+        // Adaptive bottom Dock bar:
+        // - Fullscreen games / Stage / Lock screen -> instant hide, zero flicker.
+        // - autohide == 0 + maximized/overlapping window -> transform cleanly into full-width Teto Bottom Bar
+        //   filling the exact bottom 48px strip flush against maximized apps (always visible, zero gap!).
+        // - autohide == 0 + empty desktop -> airy floating Familiar 2.0 Dock pill over live wallpaper.
+        // - autohide == 1 -> smooth edge-triggered reveal.
+        bool wantBarFill = !testing && p.desk && p.dock && p.dockTop && !p.autohide && p.hideTaskbar &&
+                           dockOverlapped && !game && !showWnd && !locked;
+        if (!motion.dockReordering && wantBarFill != dockBarFill) {
+            dockBarFill = wantBarFill;
+            layoutDock();
+            motion.dockNeedsPaint = true;
+        }
+        if (p.dock && p.dockTop && !testing && (game || showWnd || locked)) {
+            if (systray::ctxMenu.visible) systray::ctxMenu.hide();
+            if (systray::flyout.visible) systray::flyout.hide();
+            if (systray::engine.isOverflowOpen()) systray::engine.closeOverflow();
+            if (winPeek.visible) winPeek.hide();
+            hiddenDock = true;
+            dockEdgeSince = 0;
+            motion.dockHiddenTarget = true;
+            motion.dockHideT = 1.f;
+            motion.dockNeedsPaint = false;
+            if (d.visible) hideTile(d);
+        } else if (p.dock && p.autohide && !dragging && !testing) {
+            int dockEdge = (!testing && p.hideTaskbar) ? sh : int(area.bottom);
+            bool atEdge = pt.y >= dockEdge - 4 && pt.x >= d.x - 24 && pt.x < d.x + d.w + 24;
+            if (atEdge) {
+                if (!dockEdgeSince) dockEdgeSince = n;
+            } else {
+                dockEdgeSince = 0;
+            }
+            bool overVisible = d.visible && !hiddenDock && inTile(d, pt, 8);
+            bool reveal = overVisible || systray::isAnyOpen() || winPeek.visible || (atEdge && n >= dockEdgeSince + 110);
+            if (reveal) wakeDock = n + 750;
+            hiddenDock = n > wakeDock;
+            motion.dockHiddenTarget = hiddenDock;
+            if (!hiddenDock && !d.visible && d.handle) {
+                revealDock = true;
+            } else if (hiddenDock && motion.dockHideT >= 0.995f && d.visible) {
+                hideTile(d);
+            }
+        } else {
+            dockEdgeSince = 0;
+            hiddenDock = false;
+            motion.dockHiddenTarget = false;
+            if (p.dock && !d.visible && d.handle && !game && !showWnd && !locked) {
+                motion.dockHideT = 0.f;
+                revealDock = true;
+            }
+        }
+
+        updateWinPeekHover(n, pt, d);
+
+        // Never repaint a completely hidden Dock on background WinEvents!
+        // Note: Dock never moves its window on mouse drag, so repainting while dragging == d.handle
+        // is required for live 60fps in-Dock drag-to-reorder animation.
+        dockAnimating = revealDock || (d.visible && (motion.dockNeedsPaint || motion.tileDirty(DOCK) ||
+                                                     motion.dockReordering || motion.dockDropping()));
+        if ((dragging != d.handle || motion.dockReordering || d.b.down >= 0) && (revealDock || d.visible) &&
+            (dockAnimating || (d.visible && animate && due && p.audio && n < sound.lastSound + 1200))) {
+            motion.dockNeedsPaint = false;
+            repaint(DOCK);
+            if (revealDock) {
+                if (p.dockTop && d.handle)
+                    SetWindowPos(d.handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                else
+                    enforceZOrder();
+            }
+        }
+
+        for (int k = 0; k < WALL; k++) {
+            auto &t = tiles[k];
+            if (!t.visible || k == DOCK || dragging == t.handle ||
+                (!active && !(k == ISLAND && p.top)))
+                continue;
+            // Submit all dirty interactive layers before the single frame commit.
+            if (motion.tileDirty(k)) {
+                repaint(k);
+                continue;
+            }
+
+            int rate = 1000;
+            if (k == CLOCK) {
+                // Continuous 60fps millisecond sweep for analog clock; 1Hz for digital clock.
+                rate = (p.analog && animate) ? frame : 980;
+            } else if (k == FOCUS || k == WORLD || k == SYSTEMINFO || k == BARR || k == BARL) {
+                rate = 980;
+            } else if (k == MUSIC || k == ISLAND || k == FACE || k == GLOBE) {
+                bool frequent =
+                    !paused && (k == GLOBE || k == FACE || sound.energy > .003f ||
+                                ((k == MUSIC || k == ISLAND) && song.playing) ||
+                                (k == ISLAND && (islandLarge() || motion.waveAmp > .002f)));
+                rate = frequent ? frame : 750;
+            } else {
+                rate = k == WEATHER ? 2200 : 30000;
+            }
+            if (n >= t.last + rate) repaint(k);
+        }
+
+        // Pace CPU ambient FX at ~24fps during active Dock/Island motion so pointer animations stay locked 60fps.
+        int fxInterval = (dockAnimating || islandMorphing) ? max(frame, 42) : frame;
+        if (animate && wallRenderActive() && p.effect && n >= fxTime) {
+            fxTime = n + fxInterval;
+            drawEffect();
+        }
+        if ((!animate || !p.effect || !wallRenderActive()) && !wallUseDComp && tiles[FX].s.dc) tiles[FX].s.reset();
+        if ((!animate || !sparse()) && !wallUseDComp && !deskVideoWant && tiles[WALL].s.dc) tiles[WALL].s.reset();
+    }
+
+    batchingDComp = prevBatch;
+    if (compositor.ready && compositor.dirty) {
+        if (!compositor.commit() && compositor.isDeviceLost()) {
+            compositor.recover();
+            updateDesk(true);
+        }
+    }
+
+    // Adaptive 60fps timer rate: silky 16ms during any motion/video/3D/sine-wave/clock sweep, idle when settled.
+    bool islandLive = p.desk && p.island && p.top && !game && !locked && !paused &&
+                      (song.playing || sound.energy > 0.003f || islandLarge() || motion.waveAmp > 0.002f || island2Live);
+    bool desktopKinetic = animate && ((p.widgets & ((1 << FACE) | (1 << GLOBE))) != 0 ||
+                                      (p.analog && (p.widgets & (1 << CLOCK)) != 0) ||
+                                      ((p.widgets & (1 << MUSIC)) != 0 && (song.playing || sound.energy > 0.003f)));
+    bool continuousMotion = motion.hasActiveAnimation() || (tiles[DOCK].visible && motion.dockNeedsPaint) ||
+                            dragging != nullptr || island2Live || winPeek.visible || peekHoverAt != 0 ||
+                            wallFading || islandMorphing || dockAnimating || islandLive || desktopKinetic ||
+                            (deskVideoWant && animate && videoMgr.desk.isOpen()) ||
+                            (previewVideoWant && !paused);
+    if (continuousMotion) {
+        setTimerRate(16);
+    } else if (listen || live || (animate && p.effect)) {
+        setTimerRate(min(33, frame));
+    } else if (p.top || expanded) {
+        setTimerRate(80);
+    } else if (studioOn) {
+        setTimerRate(120);
+    } else {
+        setTimerRate(250);
+    }
+}
+
+int timerRate = 0;
+void setTimerRate(int v) {
+    if (v != timerRate && mainWnd) {
+        timerRate = v;
+        SetTimer(mainWnd, 1, v, nullptr);
+    }
+}
