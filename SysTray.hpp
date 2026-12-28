@@ -44,8 +44,8 @@ inline wstring trimWs(wstring s) {
 inline void parseTrayLabel(const wstring &raw, wstring &nameOut, wstring &tipOut) {
     wstring clean = trimWs(raw);
     if (clean.empty()) {
-        nameOut = L"Фоновое приложение";
-        tipOut = L"Фоновое приложение · ПКМ для системного меню";
+        nameOut = tr(L"Фоновое приложение", L"Background app");
+        tipOut = tr(L"Фоновое приложение · ПКМ для системного меню", L"Background app · Right-click for system menu");
         return;
     }
     vector<wstring> lines;
@@ -58,7 +58,7 @@ inline void parseTrayLabel(const wstring &raw, wstring &nameOut, wstring &tipOut
         pos = nl + 1;
     }
     if (lines.empty()) {
-        nameOut = L"Фоновое приложение";
+        nameOut = tr(L"Фоновое приложение", L"Background app");
         tipOut = nameOut;
         return;
     }
@@ -70,7 +70,7 @@ inline void parseTrayLabel(const wstring &raw, wstring &nameOut, wstring &tipOut
     }
     // Strip inline live stats from Task Manager ("Диспетчер задач ЦП 22%") for clean short title.
     if (first.rfind(L"Диспетчер задач ", 0) == 0) {
-        nameOut = L"Диспетчер задач";
+        nameOut = tr(L"Диспетчер задач", L"Task Manager");
     } else if (first.rfind(L"Task Manager ", 0) == 0) {
         nameOut = L"Task Manager";
     } else {
@@ -1090,7 +1090,7 @@ inline void paintFlyout(C &c, const vector<TrayItem> &list, int w, int h, int ho
 
     // Header: Teto mark + title + live count pill + native overflow button + settings gear
     c.tetoMark(16.f, 13.f, 15.f, ac);
-    c.tx(L"Трей", 38.f, 8.f, 64.f, 26.f, 13.5f, fg, 1);
+    c.tx(tr(L"Трей", L"Tray"), 38.f, 8.f, 64.f, 26.f, 13.5f, fg, 1);
 
     int total = int(list.size());
     wstring cnt = num(total);
@@ -1111,7 +1111,7 @@ inline void paintFlyout(C &c, const vector<TrayItem> &list, int w, int h, int ho
     bool natHot = (hotId == A_TRAY_NATIVE);
     c.box(natX, 8.f, natW, 26.f, 7.f, natHot ? surfRaisedHi : surfRaised, natHot ? edgeHi : edge);
     c.ic(0xe8a7, natX + 14.f, 21.f, 11.f, natHot ? ac : muted);
-    c.tx(L"Меню трея", natX + 24.f, 8.f, natW - 28.f, 26.f, 11.f, natHot ? fg : muted, 1);
+    c.tx(tr(L"Меню трея", L"Tray menu"), natX + 24.f, 8.f, natW - 28.f, 26.f, 11.f, natHot ? fg : muted, 1);
 
     c.line(14.f, float(FlyoutMetrics::HEADER_H), float(w - 14), float(FlyoutMetrics::HEADER_H), 0x18ffffff, 1.f);
 
@@ -1119,8 +1119,8 @@ inline void paintFlyout(C &c, const vector<TrayItem> &list, int w, int h, int ho
     int shown = min(total, FlyoutMetrics::MAX_SHOW);
     int hoveredItem = -1;
     if (shown == 0) {
-        c.tx(L"Значки трея ещё не загружены", 16.f, float(FlyoutMetrics::HEADER_H + 14), float(w - 32), 20.f, 12.5f, muted, 0, 1);
-        c.tx(L"Нажмите «Меню трея» или откройте настройки", 16.f, float(FlyoutMetrics::HEADER_H + 36), float(w - 32), 18.f, 11.f, dim, 0, 1);
+        c.tx(tr(L"Значки трея ещё не загружены", L"Tray icons are still loading"), 16.f, float(FlyoutMetrics::HEADER_H + 14), float(w - 32), 20.f, 12.5f, muted, 0, 1);
+        c.tx(tr(L"Нажмите «Меню трея» или откройте настройки", L"Choose Tray menu or open Settings"), 16.f, float(FlyoutMetrics::HEADER_H + 36), float(w - 32), 18.f, 11.f, dim, 0, 1);
     } else {
         float y0 = float(FlyoutMetrics::HEADER_H + 8);
         for (int i = 0; i < shown; ++i) {
@@ -1157,11 +1157,11 @@ inline void paintFlyout(C &c, const vector<TrayItem> &list, int w, int h, int ho
         c.circle(20.f, footY + FlyoutMetrics::FOOTER_H * .5f, 2.5f, ac);
         c.tx(list[hoveredItem].tooltip, 30.f, footY, float(w - 44), float(FlyoutMetrics::FOOTER_H), 11.5f, fg, 1);
     } else if (hotId == A_TRAY_NATIVE) {
-        c.tx(L"Открыть системный трей Windows", 16.f, footY, float(w - 32), float(FlyoutMetrics::FOOTER_H), 11.f, muted);
+        c.tx(tr(L"Открыть системный трей Windows", L"Open the Windows system tray"), 16.f, footY, float(w - 32), float(FlyoutMetrics::FOOTER_H), 11.f, muted);
     } else if (hotId == A_TRAY_SETTINGS) {
-        c.tx(L"Настройки значков трея Windows", 16.f, footY, float(w - 32), float(FlyoutMetrics::FOOTER_H), 11.f, muted);
+        c.tx(tr(L"Настройки значков трея Windows", L"Windows tray icon settings"), 16.f, footY, float(w - 32), float(FlyoutMetrics::FOOTER_H), 11.f, muted);
     } else {
-        c.tx(L"ЛКМ — открыть · ПКМ — меню приложения", 16.f, footY, float(w - 32), float(FlyoutMetrics::FOOTER_H), 11.f, dim);
+        c.tx(tr(L"ЛКМ — открыть · ПКМ — меню приложения", L"Click to open · Right-click for app menu"), 16.f, footY, float(w - 32), float(FlyoutMetrics::FOOTER_H), 11.f, dim);
     }
     c.alpha = prevAlpha;
 }
@@ -1205,7 +1205,9 @@ struct FlyoutWindow {
             paintFlyout(c, items, lw, lh, btns.hot, false, t);
         }
         surf.present(hwnd, pos.x, pos.y + riseY, -1);
-        SetWindowPos(hwnd, HWND_TOPMOST, pos.x, pos.y + riseY, pw, ph, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        if (!IsWindowVisible(hwnd)) {
+            SetWindowPos(hwnd, HWND_TOPMOST, pos.x, pos.y + riseY, pw, ph, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        }
         if (animating && t >= 0.998f) {
             animating = false;
             KillTimer(hwnd, 1);
@@ -1229,6 +1231,7 @@ struct FlyoutWindow {
         openAt = now();
         animating = !motion.instant;
         paint();
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
         if (animating) SetTimer(hwnd, 1, 16, nullptr);
         SetForegroundWindow(hwnd);
         motion.dockNeedsPaint = true;
@@ -1338,12 +1341,13 @@ inline vector<DWORD> findTrayPids(const TrayItem &item, bool &isSystemOut) {
             if (pe.th32ProcessID == 0 || pe.th32ProcessID == selfPid) continue;
             wstring bn = TrayIconResolver::lowerCopy(baseName(pe.szExeFile));
             bool matched = (!targetBase.empty() && bn == targetBase);
-            if (!matched && !targetExe.empty()) {
+            if (matched && !targetExe.empty()) {
+                matched=false;
                 HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
                 if (hp) {
                     wstring ip = TrayIconResolver::lowerCopy(taskbar::imagePath(hp));
                     CloseHandle(hp);
-                    if (ip == targetExe) matched = true;
+                    matched = ip == targetExe;
                 }
             }
             if (matched) pids.push_back(pe.th32ProcessID);
@@ -1353,62 +1357,44 @@ inline vector<DWORD> findTrayPids(const TrayItem &item, bool &isSystemOut) {
     return pids;
 }
 
+constexpr UINT wmTrayCloseResult=WM_APP+114;
 inline void closeTrayAppAsync(const TrayItem &item, bool forceKill) {
     if (testing) return;
-    struct CloseJob {
-        TrayItem item;
-        bool forceKill;
-    };
-    auto *job = new CloseJob{item, forceKill};
+    struct CloseJob { TrayItem item; bool forceKill; HWND owner; };
+    auto *job = new CloseJob{item, forceKill, mainWnd};
     HANDLE th = CreateThread(nullptr, 0, [](void *raw) -> DWORD {
         std::unique_ptr<CloseJob> j(static_cast<CloseJob *>(raw));
-        bool isSys = false;
-        auto pids = findTrayPids(j->item, isSys);
-        if (isSys || pids.empty()) return 0;
-
-        if (!j->forceKill) {
-            struct PostCtx { const vector<DWORD> *pids; };
-            PostCtx pc{&pids};
-            EnumWindows([](HWND h, LPARAM lp) -> BOOL {
-                auto *c = reinterpret_cast<PostCtx *>(lp);
-                DWORD pid = 0;
-                GetWindowThreadProcessId(h, &pid);
-                if (std::find(c->pids->begin(), c->pids->end(), pid) != c->pids->end()) {
-                    PostMessageW(h, WM_CLOSE, 0, 0);
-                }
+        bool system=false, sent=false;
+        auto pids=findTrayPids(j->item,system);
+        if (!system && !pids.empty() && !j->forceKill) {
+            // "Close" must leave save dialogs, user cancellation and tray preferences intact.
+            struct Targets {const vector<DWORD> &ids; bool sent=false;} targets{pids};
+            EnumWindows([](HWND h,LPARAM lp)->BOOL {
+                auto &ctx=*reinterpret_cast<Targets*>(lp);
+                DWORD pid=0;
+                GetWindowThreadProcessId(h,&pid);
+                if (std::find(ctx.ids.begin(),ctx.ids.end(),pid)==ctx.ids.end()) return TRUE;
+                AppWindow win;
+                if(taskbar::taskWindow(h,win) && win.ownerPid==pid &&
+                   taskbar::requestClose(win)==taskbar::CloseResult::Posted)ctx.sent=true;
                 return TRUE;
-            }, LPARAM(&pc));
-
-            vector<HANDLE> waits;
-            for (DWORD pid : pids) {
-                HANDLE hp = OpenProcess(SYNCHRONIZE, FALSE, pid);
-                if (hp) waits.push_back(hp);
-            }
-            if (!waits.empty()) {
-                WaitForMultipleObjects(DWORD(min<size_t>(waits.size(), MAXIMUM_WAIT_OBJECTS)),
-                                       waits.data(), TRUE, 650);
-                for (HANDLE hp : waits) CloseHandle(hp);
-            }
-        }
-
-        // For tray apps that minimize-to-tray on WM_CLOSE (or explicit forceKill), terminate remaining non-system PIDs cleanly.
-        bool isSys2 = false;
-        auto alive = findTrayPids(j->item, isSys2);
-        if (!isSys2) {
-            for (DWORD pid : alive) {
-                HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-                if (hp) {
-                    TerminateProcess(hp, 0);
-                    CloseHandle(hp);
-                }
+            },LPARAM(&targets));
+            sent=targets.sent;
+        } else if (!system && j->forceKill && !j->item.exePath.empty()) {
+            // Explicit End task only, after confirmation. Recheck the path on the same handle.
+            for(DWORD pid:pids) {
+                HANDLE hp=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_TERMINATE,FALSE,pid);
+                if(!hp)continue;
+                if(!_wcsicmp(taskbar::imagePath(hp).c_str(),j->item.exePath.c_str()))
+                    sent |= TerminateProcess(hp,0)!=FALSE;
+                CloseHandle(hp);
             }
         }
-        Sleep(260);
-        engine.requestScan(true);
+        PostMessageW(j->owner,wmTrayCloseResult,sent,0);
         return 0;
     }, job, 0, nullptr);
     if (th) CloseHandle(th);
-    else delete job;
+    else {delete job;PostMessageW(mainWnd,wmTrayCloseResult,0,0);}
 }
 
 struct ContextMenuMetrics {
@@ -1445,9 +1431,9 @@ inline void paintContextMenu(C &c, const TrayItem &item, bool isTeto, bool canCl
     } else {
         c.ic(item.glyph, 23.f, 22.f, 14.f, ac);
     }
-    wstring badge = isTeto ? L"Teto" : (isSystem ? L"Система" : L"В трее");
+    wstring badge = isTeto ? L"Teto" : (isSystem ? tr(L"Система", L"System") : tr(L"В трее", L"In tray"));
     float bw = max(46.f, ceilf(c.measureW(badge, 10.f, FONT_MONO)) + 12.f);
-    c.tx(item.name.empty() ? L"Приложение" : item.name, 39.f, 10.f, float(w) - 52.f - bw, 24.f, 12.5f, fg, 1);
+    c.tx(item.name.empty() ? tr(L"Приложение", L"Application") : item.name, 39.f, 10.f, float(w) - 52.f - bw, 24.f, 12.5f, fg, 1);
     c.box(float(w) - bw - 12.f, 13.f, bw, 18.f, 6.f, isTeto ? op(ac, 40) : surfRaised,
           isTeto ? op(ac, 140) : edge);
     c.mono(badge, float(w) - bw - 12.f, 13.f, bw, 18.f, 9.5f, isTeto ? ac : muted, 1);
@@ -1483,19 +1469,19 @@ inline void paintContextMenu(C &c, const TrayItem &item, bool isTeto, bool canCl
     };
 
     if (isTeto) {
-        drawRow(A_TRAY_CTX_OPEN, 0xe8a7, L"Открыть студию");
+        drawRow(A_TRAY_CTX_OPEN, 0xe8a7, tr(L"Открыть студию", L"Open studio"));
         drawRow(A_TRAY_CTX_TETO_PAUSE, pausedState ? 0xe768 : 0xe769,
-                pausedState ? L"Возобновить эффекты" : L"Пауза эффектов");
-        drawRow(A_TRAY_CTX_TETO_ZEN, 0xe708, zenState ? L"Выйти из режима дзен" : L"Режим дзен");
+                pausedState ? tr(L"Возобновить эффекты", L"Resume effects") : tr(L"Пауза эффектов", L"Pause effects"));
+        drawRow(A_TRAY_CTX_TETO_ZEN, 0xe708, zenState ? tr(L"Выйти из режима дзен", L"Exit Zen mode") : tr(L"Режим дзен", L"Zen mode"));
         drawSep();
-        drawRow(A_TRAY_CTX_TETO_EXIT, 0xe7e8, L"Выйти из Teto Desk", true);
+        drawRow(A_TRAY_CTX_TETO_EXIT, 0xe7e8, tr(L"Выйти из Teto Desk", L"Quit TetoDesk"), true);
     } else {
-        drawRow(A_TRAY_CTX_OPEN, 0xe8a7, L"Открыть приложение");
-        drawRow(A_TRAY_CTX_NATIVE, 0xe712, L"Меню приложения (Win)");
+        drawRow(A_TRAY_CTX_OPEN, 0xe8a7, tr(L"Открыть приложение", L"Open app"));
+        drawRow(A_TRAY_CTX_NATIVE, 0xe712, tr(L"Меню приложения (Win)", L"Windows app menu"));
         drawSep();
-        drawRow(A_TRAY_CTX_CLOSE, 0xe8bb, L"Закрыть приложение", true, !canClose && isSystem);
-        if (canClose && !isSystem) {
-            drawRow(A_TRAY_CTX_KILL, 0xe7e8, L"Завершить процесс", true);
+        drawRow(A_TRAY_CTX_CLOSE, 0xe8bb, tr(L"Закрыть приложение", L"Close app"), true, !canClose || isSystem);
+        if (canClose && !isSystem && !item.exePath.empty()) {
+            drawRow(A_TRAY_CTX_KILL, 0xe7e8, tr(L"Завершить процесс", L"End task"), true);
         }
     }
     c.alpha = prevA;
@@ -1527,7 +1513,7 @@ struct ContextMenuWindow {
         if (!hwnd || !visible) return;
         z = max(0.75f, ds);
         lw = ContextMenuMetrics::W;
-        lh = ContextMenuMetrics::height(isTeto, canClose, isSystem);
+        lh = ContextMenuMetrics::height(isTeto, canClose && !item.exePath.empty(), isSystem);
         int pw = int(ceilf(lw * z)), ph = int(ceilf(lh * z));
         HMONITOR mon = MonitorFromPoint(POINT{screenX, screenY}, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO mi{sizeof(mi)};
@@ -1547,7 +1533,9 @@ struct ContextMenuWindow {
             paintContextMenu(c, item, isTeto, canClose, isSystem, paused, zenMode, lw, lh, btns.hot, t);
         }
         surf.present(hwnd, px, py + riseY, -1);
-        SetWindowPos(hwnd, HWND_TOPMOST, px, py + riseY, pw, ph, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        if (!IsWindowVisible(hwnd)) {
+            SetWindowPos(hwnd, HWND_TOPMOST, px, py + riseY, pw, ph, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        }
         if (animating && t >= 0.998f) {
             animating = false;
             KillTimer(hwnd, 1);
@@ -1568,11 +1556,15 @@ struct ContextMenuWindow {
             auto pids = findTrayPids(chosen, isSystem);
             canClose = !pids.empty() && !isSystem;
         }
+        HWND owner = (flyout.hwnd && IsWindow(flyout.hwnd)) ? flyout.hwnd : nullptr;
         if (!hwnd) {
             // Strictly WDA_NONE (never SetWindowDisplayAffinity) so NVIDIA Instant Replay stays unbroken.
+            // Owned by flyout.hwnd so Win32 Z-order ALWAYS keeps the context menu strictly above the tray flyout.
             hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                                    L"TetoDesk.TrayCtx.1", L"Teto Desk Tray Menu", WS_POPUP,
-                                   0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
+                                   0, 0, 1, 1, owner, nullptr, inst, nullptr);
+        } else if (owner && GetWindow(hwnd, GW_OWNER) != owner) {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner));
         }
         if (!hwnd) return;
         btns = Buttons{};
@@ -1580,6 +1572,7 @@ struct ContextMenuWindow {
         openAt = now();
         animating = !motion.instant;
         paint();
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
         if (animating) SetTimer(hwnd, 1, 16, nullptr);
         SetForegroundWindow(hwnd);
     }
@@ -1628,8 +1621,8 @@ inline int cachedCount() {
 
 inline wstring buttonTooltip() {
     int n = cachedCount();
-    if (n > 0) return fmt(L"Приложения в трее · %d", n);
-    return L"Приложения в трее";
+    if (n > 0) return fmt(tr(L"Приложения в трее · %d", L"Tray apps · %d"), n);
+    return tr(L"Приложения в трее", L"Tray apps");
 }
 
 } // namespace systray

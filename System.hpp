@@ -90,6 +90,7 @@ enum Action {
     A_UPDATE_MUTE,
     A_UPDATE_AUTO,
     A_UPDATE_WEB,
+    A_EARLY, A_SCREEN, A_LANG, A_THEME,
     A_TAB = 100,
     A_SELECT = 120,
     A_EFFECT = 130,
@@ -126,6 +127,12 @@ enum Action {
     A_PEEK_PIN = 473,
     A_PEEK_WIN = 480,
     A_PEEK_CLOSE = 500,
+    A_DAY = 560, A_MONTH_BACK = 592, A_MONTH_NEXT, A_TODAY,
+    A_DELETE_TASK = 600, A_REPEAT_TASK = 610, A_TASK_PAGE = 620, A_NEW_DAILY,
+    A_GRID, A_FLOAT, A_MIXER, A_NETWORK, A_APP_MIX, A_RECOVER, A_SAFE, A_COMMANDS, A_OVERLAYS, A_SWITCH_KBD, A_ALIGN_WIDGETS,
+    A_REMOVE_WALLPAPER,
+    A_LIBRARY, A_LIBRARY_BACK, A_LIBRARY_NEXT,
+    A_LIBRARY_ITEM = 700, // Eight reusable cards. Item IDs never depend on library length.
     A_MARK = 1000 // A_MARK + position in seconds, independent of sort order
 };
 
@@ -179,10 +186,7 @@ float shake = -12;
 bool pinnedIsland = false;
 
 wstring hourStr(SYSTEMTIME t);
-wstring keyboardLang() {
-    HWND fg = GetForegroundWindow();
-    DWORD tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-    HKL hkl = GetKeyboardLayout(tid);
+wstring hklLangName(HKL hkl) {
     LANGID lang = LOWORD(reinterpret_cast<uintptr_t>(hkl));
     wchar_t buf[16]{};
     if (GetLocaleInfoW(MAKELCID(lang, SORT_DEFAULT), LOCALE_SISO639LANGNAME, buf, 16) > 0) {
@@ -191,6 +195,11 @@ wstring keyboardLang() {
     }
     return L"RU";
 }
+wstring keyboardLang() {
+    HWND fg = GetForegroundWindow();
+    DWORD tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    return hklLangName(GetKeyboardLayout(tid));
+}
 int focusLeft() {
     return focusEnd ? int((max(focusEnd, now()) - now() + 999) / 1000) : remaining ? remaining : p.focus * 60;
 }
@@ -198,10 +207,10 @@ float fraction() {
     return song.duration > 0 ? float(song.elapsed() / song.duration) : 0.f;
 }
 wstring currentTitle() {
-    return song.hasTrackMeta ? song.title : L"Нет воспроизведения";
+    return song.hasTrackMeta ? song.title : tr(L"Нет воспроизведения", L"Nothing playing");
 }
 wstring currentBy() {
-    return !song.connected ? L"Запустите плеер в Windows" : song.artist.empty() ? song.source : song.artist;
+    return !song.connected ? tr(L"Запустите плеер в Windows", L"Open a media player") : song.artist.empty() ? song.source : song.artist;
 }
 wstring baseName(wstring path) {
     auto s = path.find_last_of(L"\\/");
@@ -210,6 +219,8 @@ wstring baseName(wstring path) {
     if (dot != wstring::npos) path.resize(dot);
     return path;
 }
+#include "Agenda.hpp"
+#include "MixMemory.hpp"
 #include "Taskbar.hpp"
 #include "SysTray.hpp"
 
@@ -255,46 +266,31 @@ bool startLink(bool toggle = false) {
                     !_wcsicmp(target, exe.c_str());
         if (!toggle) return same;
         if (!same) {
-            notify(L"Ярлык с таким именем уже существует");
+            notify(tr(L"Ярлык с таким именем уже существует", L"Another shortcut has this name"));
             return false;
         }
         if (DeleteFileW(path.c_str())) {
-            notify(L"Ярлык убран из меню «Пуск»");
+            notify(tr(L"Ярлык убран из меню «Пуск»", L"Removed from Start"));
             return false;
         }
-        notify(L"Не удалось удалить ярлык");
+        notify(tr(L"Не удалось удалить ярлык", L"Could not remove shortcut"));
         return true;
     } else if (toggle) {
         link->SetPath(exe.c_str());
         link->SetIconLocation(exe.c_str(), 0);
         link->SetDescription(L"Teto Desk");
         if (SUCCEEDED(file->Save(path.c_str(), TRUE))) {
-            notify(L"Teto Desk добавлен в меню «Пуск»");
+            notify(tr(L"Teto Desk добавлен в меню «Пуск»", L"TetoDesk added to Start"));
             return true;
         }
-        notify(L"Не удалось сохранить ярлык");
+        notify(tr(L"Не удалось сохранить ярлык", L"Could not save shortcut"));
     }
     return false;
 }
 bool linked = false;
-bool startup(int state = -1) {
-    HKEY key{};
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, autoKey, 0, KEY_QUERY_VALUE | (state >= 0 ? KEY_SET_VALUE : 0),
-                      &key) != ERROR_SUCCESS)
-        return false;
-    wstring path = L"\"" + exe + L"\" --login";
-    wchar_t b[2048]{};
-    DWORD len = sizeof(b);
-    if (state == 1)
-        RegSetValueExW(key, L"TetoDesk", 0, REG_SZ, (BYTE *)path.c_str(), DWORD((path.size() + 1) * 2));
-    if (state == 0) RegDeleteValueW(key, L"TetoDesk");
-    bool ok =
-        RegQueryValueExW(key, L"TetoDesk", nullptr, nullptr, (BYTE *)b, &len) == ERROR_SUCCESS && path == b;
-    RegCloseKey(key);
-    return ok;
-}
+#include "Login.hpp"
 struct Weather {
-    wstring city, temp = L"—", brief = L"Указать город";
+    wstring city, temp = L"—", brief = tr(L"Указать город", L"Set city");
     int code = -1;
 };
 Weather weather;
@@ -342,7 +338,7 @@ string field(const string &s, const string &key, size_t start = 0) {
 void askWeather() {
     if (fetching || p.city.empty() || testing || now() < weatherDue) return;
     fetching = true;
-    weather.brief = L"Обновление…";
+    weather.brief = tr(L"Обновление…", L"Updating…");
     auto h = CreateThread(
         nullptr, 0,
         [](void *raw) -> DWORD {
@@ -351,26 +347,26 @@ void askWeather() {
             for (unsigned char a : utf8(m->city))
                 city += fmt(L"%%%02X", int(a));
             auto geo =
-                httpText(L"geocoding-api.open-meteo.com", L"/v1/search?count=1&language=ru&name=" + city);
+                httpText(L"geocoding-api.open-meteo.com", tr(L"/v1/search?count=1&language=ru&name=", L"/v1/search?count=1&language=en&name=") + city);
             auto lat = field(geo, "latitude"), lon = field(geo, "longitude");
-            m->brief = geo.empty() ? L"Нет связи" : L"Город не найден";
+            m->brief = geo.empty() ? tr(L"Нет связи", L"Offline") : tr(L"Город не найден", L"City not found");
             if (!lat.empty() && !lon.empty()) {
                 string j =
                     httpText(L"api.open-meteo.com", L"/v1/forecast?latitude=" + utf16(lat) + L"&longitude=" +
                                                         utf16(lon) + L"&current=temperature_2m,weather_code");
                 size_t start = j.find("\"current\"");
                 auto temp = field(j, "temperature_2m", start), code = field(j, "weather_code", start);
-                m->brief = L"Нет данных";
+                m->brief = tr(L"Нет данных", L"No data");
                 if (!temp.empty() && !code.empty()) {
                     m->temp = num(lround(atof(temp.c_str()))) + L"°";
                     int k = m->code = atoi(code.c_str());
-                    m->brief = k == 0                                       ? L"Ясно"
-                               : k <= 2                                     ? L"Малооблачно"
-                               : k == 3                                     ? L"Пасмурно"
-                               : k <= 48                                    ? L"Туман"
-                               : (k >= 71 && k <= 77) || k == 85 || k == 86 ? L"Снег"
-                               : k >= 95                                    ? L"Гроза"
-                                                                            : L"Дождь";
+                    m->brief = k == 0                                       ? tr(L"Ясно", L"Clear")
+                               : k <= 2                                     ? tr(L"Малооблачно", L"Partly cloudy")
+                               : k == 3                                     ? tr(L"Пасмурно", L"Cloudy")
+                               : k <= 48                                    ? tr(L"Туман", L"Fog")
+                               : (k >= 71 && k <= 77) || k == 85 || k == 86 ? tr(L"Снег", L"Snow")
+                               : k >= 95                                    ? tr(L"Гроза", L"Thunderstorm")
+                                                                            : tr(L"Дождь", L"Rain");
                 }
             }
             if (PostMessageW(mainWnd, wmWeather, 0, (LPARAM)m.get())) m.release();

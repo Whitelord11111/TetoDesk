@@ -98,21 +98,21 @@ struct State {
     }
 
     void showVolume(int level, bool isMuted) {
-        triggerOsd(OSD_VOLUME, isMuted ? L"Без звука" : fmt(L"%d%%", clamp(level, 0, 100)), L"",
+        triggerOsd(OSD_VOLUME, isMuted ? tr(L"Без звука", L"Muted") : fmt(L"%d%%", clamp(level, 0, 100)), L"",
                    clamp(level / 100.f, 0.f, 1.f), isMuted, 1650);
     }
 
     void showLang(const wstring &lang) {
         if (lang.empty()) return;
-        triggerOsd(OSD_LANG, lang, L"Раскладка", 0.f, false, 1250);
+        triggerOsd(OSD_LANG, lang, tr(L"Раскладка", L"Layout"), 0.f, false, 1250);
     }
 
     void showClip(const wstring &preview) {
-        triggerOsd(OSD_CLIP, L"Скопировано", preview, 0.f, false, 1350);
+        triggerOsd(OSD_CLIP, tr(L"Скопировано", L"Copied"), preview, 0.f, false, 1350);
     }
 
     void showFocus(const wstring &msg) {
-        triggerOsd(OSD_FOCUS, msg, L"Фокус", 0.f, false, 2300);
+        triggerOsd(OSD_FOCUS, msg, tr(L"Фокус", L"Focus"), 0.f, false, 2300);
     }
 
     // Push a text snippet into in-memory history (deduplicated, newest first)
@@ -210,7 +210,7 @@ struct State {
         }
 
         // Observe live Volume/Mute and Keyboard Layout changes (after 2s startup grace)
-        if (!testing && p.desk && p.island && p.osd && !quietEnv) {
+        if (!testing && deskOn() && p.island && p.osd && !quietEnv) {
             if (!trackersInit) {
                 if (n > epoch + 2200) {
                     lastVol = sound.level;

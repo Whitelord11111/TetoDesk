@@ -52,7 +52,8 @@ inline bool isNewerVersion(const wstring &candidate, const wstring &current) {
     auto b = parseSemver(current);
     if (a[0] != b[0]) return a[0] > b[0];
     if (a[1] != b[1]) return a[1] > b[1];
-    return a[2] > b[2];
+    if (a[2] != b[2]) return a[2] > b[2];
+    return current.find(L"-preview")!=wstring::npos && candidate.find(L'-')==wstring::npos;
 }
 
 inline bool extractJsonString(const string &json, const string &key, string &out, size_t start = 0,
@@ -153,7 +154,7 @@ inline wstring summarizeNotes(const string &bodyUtf8) {
             }
         }
     }
-    return L"Доступны исправления и новые возможности";
+    return tr(L"Доступны исправления и новые возможности", L"Fixes and new features available");
 }
 
 inline bool parseReleaseJson(const string &json, ReleaseInfo &out) {
@@ -350,7 +351,7 @@ struct Engine {
                     std::lock_guard<std::mutex> g(self.lock);
                     if (!ok) {
                         self.stage = Stage::Error;
-                        self.errorText = L"Нет связи с GitHub";
+                        self.errorText = tr(L"Нет связи с GitHub", L"Cannot reach GitHub");
                     } else if (isNewerVersion(info.version, APP_VERSION)) {
                         self.latest = std::move(info);
                         self.stage = Stage::Available;
@@ -406,7 +407,7 @@ struct Engine {
                                      FILE_ATTRIBUTE_NORMAL, nullptr);
                 }
                 bool ok = false;
-                wstring err = L"Не удалось скачать обновление";
+                wstring err = tr(L"Не удалось скачать обновление", L"Could not download update");
                 if (hf != INVALID_HANDLE_VALUE) {
                     URL_COMPONENTS uc{};
                     uc.dwStructSize = sizeof(uc);
@@ -479,11 +480,11 @@ struct Engine {
                     CloseHandle(hf);
                     if (ok && !validatePeExecutable(dest, info.expectedSize)) {
                         ok = false;
-                        err = L"Файл обновления повреждён";
+                        err = tr(L"Файл обновления повреждён", L"Corrupt update file");
                     }
                     if (!ok) DeleteFileW(dest.c_str());
                 } else {
-                    err = L"Нет прав на запись обновления";
+                    err = tr(L"Нет прав на запись обновления", L"No permission to save update");
                 }
 
                 {
@@ -562,40 +563,40 @@ struct Engine {
             // Header: Teto mark + title + close button
             c.tetoMark(16, 16, 18, ac);
             wstring title = (st == Stage::Downloading)
-                                ? L"Скачивание обновления…"
+                                ? tr(L"Скачивание обновления…", L"Downloading update…")
                                 : (st == Stage::Installing)
-                                      ? L"Перезапуск Teto Desk…"
+                                      ? tr(L"Перезапуск Teto Desk…", L"Restarting TetoDesk…")
                                       : (st == Stage::Error)
-                                            ? L"Ошибка обновления"
-                                            : (L"Доступен Teto Desk " + (info.tag.empty() ? info.version : info.tag));
+                                            ? tr(L"Ошибка обновления", L"Update error")
+                                            : (tr(L"Доступен Teto Desk ", L"TetoDesk available ") + (info.tag.empty() ? info.version : info.tag));
             c.tx(title, 42, 13, w - 82, 24, 14, fg, 1);
             if (st != Stage::Installing) miniBtn(c, A_UPDATE_LATER, w - 24, 25, 0xe8bb, false, 11);
 
             if (st == Stage::Downloading) {
                 uint64_t done = dlDone.load(), tot = dlTotal.load();
                 float frac = tot > 0 ? clamp(float(double(done) / double(tot)), 0.f, 1.f) : 0.15f;
-                wstring sub = tot > 0 ? fmt(L"%.1f / %.1f МБ  (%d%%)", done / 1048576.0, tot / 1048576.0,
+                wstring sub = tot > 0 ? fmt(tr(L"%.1f / %.1f МБ  (%d%%)", L"%.1f / %.1f MB  (%d%%)"), done / 1048576.0, tot / 1048576.0,
                                             int(roundf(frac * 100.f)))
-                                      : fmt(L"Загружено %.1f МБ…", done / 1048576.0);
+                                      : fmt(tr(L"Загружено %.1f МБ…", L"Downloaded %.1f MB…"), done / 1048576.0);
                 c.mono(sub, 16, 48, w - 32, 20, 12, muted);
                 c.box(16, 76, w - 32, 7, 3.5f, 0x24ffffff);
                 c.box(16, 76, max(10.f, (w - 32) * frac), 7, 3.5f, ac);
-                c.tx(L"После загрузки приложение автоматически обновится и перезапустится",
+                c.tx(tr(L"После загрузки приложение автоматически обновится и перезапустится", L"TetoDesk will update and restart after the download"),
                      16, 94, w - 32, 34, 11.5f, dim);
             } else if (st == Stage::Error) {
-                c.tx(err.empty() ? L"Не удалось загрузить файл с GitHub" : err, 16, 46, w - 32, 22, 12.5f, muted);
-                c.tx(L"Вы можете скачать вручную со страницы релиза", 16, 68, w - 32, 20, 11.5f, dim);
-                c.btn(A_UPDATE_WEB, 16, 100, 164, 34, L"Открыть GitHub", 0xe8a7, 1);
-                c.btn(A_UPDATE_LATER, 188, 100, 80, 34, L"Закрыть", 0, 0);
-                c.btn(A_UPDATE_MUTE, 276, 100, 84, 34, L"Скрыть", 0, 0);
+                c.tx(err.empty() ? tr(L"Не удалось загрузить файл с GitHub", L"Could not download from GitHub") : err, 16, 46, w - 32, 22, 12.5f, muted);
+                c.tx(tr(L"Вы можете скачать вручную со страницы релиза", L"Download manually from the release page"), 16, 68, w - 32, 20, 11.5f, dim);
+                c.btn(A_UPDATE_WEB, 16, 100, 164, 34, tr(L"Открыть GitHub", L"Open GitHub"), 0xe8a7, 1);
+                c.btn(A_UPDATE_LATER, 188, 100, 80, 34, tr(L"Закрыть", L"Close"), 0, 0);
+                c.btn(A_UPDATE_MUTE, 276, 100, 84, 34, tr(L"Скрыть", L"Hide"), 0, 0);
             } else {
                 c.mono(wstring(L"v") + APP_VERSION + L"  →  v" + info.version, 42, 36, w - 58, 18, 11.5f, ac);
-                c.tx(info.notes.empty() ? L"Новая версия готова к установке" : info.notes,
+                c.tx(info.notes.empty() ? tr(L"Новая версия готова к установке", L"An update is ready") : info.notes,
                      16, 62, w - 32, 24, 12, muted);
                 // 3 crisp actions: Update & Restart | Later | Never bother again
-                c.btn(A_UPDATE_NOW, 16, 100, 134, 34, L"Обновить", 0xe896, 1);
-                c.btn(A_UPDATE_LATER, 158, 100, 76, 34, L"Позже", 0, 0);
-                c.btn(A_UPDATE_MUTE, 242, 100, 118, 34, L"Не беспокоить", 0, 0);
+                c.btn(A_UPDATE_NOW, 16, 100, 134, 34, tr(L"Обновить", L"Update"), 0xe896, 1);
+                c.btn(A_UPDATE_LATER, 158, 100, 76, 34, tr(L"Позже", L"Later"), 0, 0);
+                c.btn(A_UPDATE_MUTE, 242, 100, 118, 34, tr(L"Не беспокоить", L"Do not disturb"), 0, 0);
             }
         }
         surf.present(hwnd, px, py);
@@ -617,9 +618,9 @@ struct Engine {
                     showPopup();
                 }
             } else if (st == Stage::UpToDate && manual) {
-                notify(wstring(L"Установлена актуальная версия Teto Desk ") + APP_VERSION);
+                notify(wstring(tr(L"Установлена актуальная версия Teto Desk ", L"TetoDesk is up to date ")) + APP_VERSION);
             } else if (st == Stage::Error && manual) {
-                notify(L"Не удалось проверить обновления (нет связи с GitHub)");
+                notify(tr(L"Не удалось проверить обновления (нет связи с GitHub)", L"Update check failed. Cannot reach GitHub."));
             }
             if (IsWindowVisible(mainWnd)) InvalidateRect(mainWnd, nullptr, FALSE);
         } else if (wp == 1) {
@@ -639,10 +640,10 @@ struct Engine {
                     {
                         std::lock_guard<std::mutex> g(lock);
                         stage = Stage::Error;
-                        errorText = L"Не удалось запустить установщик обновления";
+                        errorText = tr(L"Не удалось запустить установщик обновления", L"Could not start the updater");
                     }
                     if (visible) paint();
-                    notify(L"Не удалось запустить перезапуск обновления");
+                    notify(tr(L"Не удалось запустить перезапуск обновления", L"Could not restart after update"));
                 }
             } else {
                 if (visible) paint();

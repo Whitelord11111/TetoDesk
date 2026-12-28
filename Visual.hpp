@@ -478,9 +478,52 @@ struct Backing {
     }
 };
 
+// Screen-space alpha layer. Avoid a GDI+ state stack and two transforms per particle.
+// The output buffer is a top-down premultiplied BGRA DIB, never the wallpaper itself.
+bool particlesEnabled(){return p.overlays && !paused && p.effect!=0;}
+void particleOverlay(Surface &dst, int fx, float time){
+    if(!dst.data)return;
+    const int w=dst.w,h=dst.h;
+    if(!dst.sparseValid)memset(dst.data,0,size_t(w)*h*4);
+    else for(const auto &rect:dst.particleRects)
+        for(int y=rect.top;y<rect.bottom;y++)
+            memset(dst.data+4*(size_t(y)*w+rect.left),0,4*(rect.right-rect.left));
+    dst.sparseValid=true;
+    dst.particleRects.clear();
+    if(!p.overlays || paused || (fx!=1 && fx!=2))return;
+    float t=time*(.2f+.018f*p.speed), z=max(.62f,min(w,h)/720.f);
+    for(int j=0;j<14+2*p.detail;j++){
+        float b=seed(j+7),q=fract(seed(j+103)+t*(.032f+.066f*b));
+        float x=w*fract(seed(j+19)+.044f*sinf(q*5+j)+.13f*q),y=h*(1.08f*q-.04f);
+        float r=z*(.65f+b*(fx==1?4.4f:2.4f));
+        float angle=fx==1?(37*j+48*t)*(PI/180.f):0.f;
+        float cs=cosf(angle),sn=sinf(angle),rx=fx==1?r*1.21f:r,ry=fx==1?r*(.29f+.24f*cosf(2*t+j)):r;
+        x-=sn*(ry-.5f*r);y+=cs*(ry-.5f*r);
+        float opacity=(80+1.6f*p.intensity)*(.33f+.67f*sinf(q*PI))*min(1.f,2*ry);
+        ry=max(.5f,ry);
+        U col=fx==2?fg:(j%3?0xffe8c2ca:ac);
+        int x0=max(0,int(floorf(x-rx-1))),x1=min(w,int(ceilf(x+rx+1)));
+        int y0=max(0,int(floorf(y-rx-1))),y1=min(h,int(ceilf(y+rx+1)));
+        if(x0>=x1 || y0>=y1)continue;
+        dst.particleRects.push_back({x0,y0,x1,y1});
+        float ux=cs/rx,uy=sn/rx,vx=-sn/ry,vy=cs/ry;
+        for(int iy=y0;iy<y1;iy++){
+            float u=(x0+.5f-x)*ux+(iy+.5f-y)*uy,v=(x0+.5f-x)*vx+(iy+.5f-y)*vy;
+            BYTE *px=dst.data+4*(size_t(iy)*w+x0);
+            for(int ix=x0;ix<x1;ix++,px+=4,u+=ux,v+=vx){
+                float alpha=clamp(.5f+(1-u*u-v*v)*(.5f*ry),0.f,1.f);
+                if(alpha<=0)continue;
+                int a=int(alpha*opacity);
+                for(int ch=0;ch<4;ch++)
+                    px[ch]=BYTE((a*int((col>>(ch*8))&255)+(255-a)*px[ch]+127)/255);
+            }
+        }
+    }
+}
+
 void ambient(C &c, int fx, float x, float y, float w, float h, float t, bool demo = false,
              Backing *cache = nullptr) {
-    if (!fx) return;
+    if (!fx || !p.overlays || paused) return;
     auto st = c.g.Save();
     c.g.SetClip(RectF(x, y, w, h), CombineModeIntersect);
     if (fx == 5 || fx == 3 || fx == 4 || fx == 6) {

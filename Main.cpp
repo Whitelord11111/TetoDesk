@@ -7,8 +7,8 @@ static LONG WINAPI crashReport(EXCEPTION_POINTERS *ep) {
     if (!testing && ep && ep->ExceptionRecord) {
         wchar_t msg[384]{};
         swprintf(msg, 384,
-                 L"Не удалось запустить Teto Desk (код исключения 0x%08lX по адресу 0x%p).\n\n"
-                 L"Убедитесь, что используется 64-битная Windows 10/11 и актуальные драйверы видеокарты.",
+                 tr(L"Не удалось запустить Teto Desk (код исключения 0x%08lX по адресу 0x%p).\n\n"
+                 L"Убедитесь, что используется 64-битная Windows 10/11 и актуальные драйверы видеокарты.", L"Could not start TetoDesk (exception 0x%08lX at 0x%p).\n\nUse 64-bit Windows 10 or 11 and an up-to-date graphics driver."),
                  ep->ExceptionRecord->ExceptionCode, ep->ExceptionRecord->ExceptionAddress);
         MessageBoxW(nullptr, msg, L"Teto Desk", MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
     }
@@ -28,7 +28,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR args, int) {
     HANDLE one =
         CreateMutexW(nullptr, FALSE, testing ? L"Local\\TetoDesk.Test.1" : L"Local\\TetoDesk.Studio.1");
     if (one && GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (!testing && !login) PostMessageW(FindWindowW(mainClass, nullptr), wmOpen, 0, 0);
+        if (!testing && !login) PostMessageW(FindWindowW(mainClass, nullptr), wmOpen, wstring(args)==L"--safe", 0);
         CloseHandle(one);
         return testing ? 6 : 0;
     }
@@ -37,7 +37,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR args, int) {
     GdiplusStartupInput cfg;
     if (GdiplusStartup(&token, &cfg, nullptr) != Ok) {
         if (!testing)
-            MessageBoxW(nullptr, L"Не удалось инициализировать GDI+ (компонент Windows).", L"Teto Desk",
+            MessageBoxW(nullptr, tr(L"Не удалось инициализировать GDI+ (компонент Windows).", L"GDI+ initialization failed."), L"Teto Desk",
                         MB_OK | MB_ICONERROR);
         return 2;
     }
@@ -55,11 +55,30 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR args, int) {
             defaults();
             settings(true);
         }
+        recovery::begin(wstring(args)==L"--safe");
         settings(false);
+        if(!wallLib::open(folder+L"\\wallpapers.v1.txt"))
+            notify(tr(L"Не удалось прочитать библиотеку обоев", L"Could not read the wallpaper library"));
+        agenda::loadMonth(today());
+        if(agenda::newDay(p,agenda::dateKey(today())))settings(true);
         choice = p.bg;
-        autoStart = startup();
+        weather=Weather{};
+        foreName=tr(L"Рабочий стол",L"Desktop");
+        loginStart::fromLogin = login;
     } else
         defaults();
+#ifdef TETO_TEST
+    if (wstring(args) == L"--offline" || wstring(args)==L"--probe-panels") {
+        int result = wstring(args)==L"--probe-panels"?panelProbe():offlineTests();
+        videoMgr.shutdown();
+        cover.reset();
+        purge();
+        GdiplusShutdown(token);
+        if (SUCCEEDED(hr)) OleUninitialize();
+        if (one) CloseHandle(one);
+        return result;
+    }
+#endif
     getPins();
     load.read();
     startMain();
@@ -67,9 +86,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR args, int) {
 #ifdef TETO_TEST
     code = tests(args);
 #else
-    if (login && p.splash) beginShow(2);
-    if (!login) showStudio();
+    if (login && p.splash && !recovery::safe) beginShow(2);
+    if (!login || recovery::safe) showStudio();
     updateDesk();
+    loginStart::initMs = now()-epoch;
     nextCheck = 0;
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

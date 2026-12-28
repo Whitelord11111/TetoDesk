@@ -323,7 +323,7 @@ struct Archive {
         bool ok = atomicWrite(marks ? bookmarks : favorites, index.tsv(marks));
         onUI([ok, marks] {
             (marks ? ui.marksError : ui.saveError) = !ok;
-            if (!ok) notify(marks ? L"Не удалось записать закладки" : L"Не удалось записать избранное");
+            if (!ok) notify(marks ? tr(L"Не удалось записать закладки", L"Could not save bookmarks") : tr(L"Не удалось записать избранное", L"Could not save favorites"));
         });
         return ok;
     }

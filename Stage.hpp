@@ -1,6 +1,33 @@
 #pragma once
 #include "Desktop.hpp"
 
+// Logical scene numbers may grow independently of the fixed renderer slots.
+bool browseScene(int pos) {
+    if(pos<0 || pos>=wallLib::total()) return false;
+    int old=choice;
+    if(pos>=BUILTIN_BG) {
+        const auto &file=wallLib::files[pos-BUILTIN_BG];
+        if(p.custom!=file) {
+            if(p.bg==CUSTOM_BG && p.applied.empty()) p.applied=p.custom;
+            videoMgr.forgetCustom(false,true);
+            thumb[CUSTOM_BG].reset();
+            customImageRetry=0;
+            p.custom=file;
+            if(old==CUSTOM_BG) motion.snapHero(CUSTOM_BG);
+        }
+        choice=CUSTOM_BG;
+        wallLib::reveal();
+    } else choice=pos;
+    motion.onHeroChange(old,choice);
+    if(videoBridge.onSelect) videoBridge.onSelect(choice);
+    return true;
+}
+
+void stepScene(int dir) {
+    int n=wallLib::total();
+    browseScene((wallLib::current()+dir+n)%n);
+}
+
 // Fullscreen showcase (Familiar 2.0 immersive HUD, frame_19.png), welcome, and restart countdown overlays.
 void stageDraw(C &c, int type, float elapsed, int width, int height, bool demo = false) {
     c.scope = SHOW;
@@ -31,15 +58,15 @@ void stageDraw(C &c, int type, float elapsed, int width, int height, bool demo =
             c.tetoMark(54, 49, 20, ac);
             wstring title = stageWall ? themeName(choice) : scene[p.mode];
             const wchar_t *sceneDesc[11] = {
-                L"3D-тор с аудиореактивной матрицей",  L"Звёздный гиперпереход и оптика",
-                L"Освещённая планета с кольцами",      L"Кристаллическая фрактальная решётка",
-                L"Северное сияние над замёрзшим озером", L"Слоистые металлические волны шёлка",
-                L"Студийный анализатор спектра",       L"Восходящие искры ритма",
-                L"Резонансный контур пульса",          L"Точный осциллограф сигнала",
-                L"Двойная фазовая спираль"};
+                tr(L"3D-тор с аудиореактивной матрицей", L"Audio-reactive 3D torus"),  tr(L"Звёздный гиперпереход и оптика", L"Interstellar jump and lens effects"),
+                tr(L"Освещённая планета с кольцами", L"Illuminated ringed planet"),      tr(L"Кристаллическая фрактальная решётка", L"Crystalline fractal lattice"),
+                tr(L"Северное сияние над замёрзшим озером", L"Northern lights over a frozen lake"), tr(L"Слоистые металлические волны шёлка", L"Layered metallic silk waves"),
+                tr(L"Студийный анализатор спектра", L"Studio spectrum analyzer"),       tr(L"Восходящие искры ритма", L"Rising sparks on the beat"),
+                tr(L"Резонансный контур пульса", L"Pulsing resonance contour"),          tr(L"Точный осциллограф сигнала", L"Precision oscilloscope"),
+                tr(L"Двойная фазовая спираль", L"Dual phase spiral")};
             wstring sub = stageWall ? (videoBridge.hasVideo && videoBridge.hasVideo(choice)
-                                           ? L"Живая видеосцена · Касане Тето"
-                                           : L"Интерактивная сцена рабочего стола")
+                                           ? tr(L"Живая видеосцена · Касане Тето", L"Live wallpaper · Kasane Teto")
+                                           : tr(L"Интерактивная сцена рабочего стола", L"Interactive desktop scene"))
                                     : sceneDesc[clamp(p.mode, 0, 10)];
             c.tx(title, 86, 36, topW - 102, 24, 17, 0xffffffff, 1);
             c.tx(sub, 86, 61, topW - 102, 18, 12.5f, muted);
@@ -87,9 +114,9 @@ void stageDraw(C &c, int type, float elapsed, int width, int height, bool demo =
                 c.tx(lbl, px + 8.f, pillY, pw - 16.f, 34.f, 12.5f, inkCol, 1, 1);
                 c.g.Restore(pst);
             };
-            hudPill(A_PAUSE, hudX, 116.f, paused ? L"Продолжить" : L"Пауза", false);
-            hudPill(stageWall ? A_STEP : A_VISNEXT, hudX + 126.f, 152.f, L"Сменить сцену", true);
-            hudPill(A_STOP, hudX + 288.f, 96.f, L"Выход", false);
+            hudPill(A_PAUSE, hudX, 116.f, paused ? tr(L"Продолжить", L"Resume") : tr(L"Пауза", L"Pause"), false);
+            hudPill(stageWall ? A_STEP : A_VISNEXT, hudX + 126.f, 152.f, tr(L"Сменить сцену", L"Change scene"), true);
+            hudPill(A_STOP, hudX + 288.f, 96.f, tr(L"Выход", L"Exit"), false);
 
             c.g.Restore(st);
         }
@@ -109,16 +136,16 @@ void stageDraw(C &c, int type, float elapsed, int width, int height, bool demo =
     c.box(x + 124, y + 5, 28, 20, 4, panel, edge);
     c.mono(L"04", x + 124, y + 5, 28, 20, 11, muted, 1);
 
-    c.tx(hello ? L"С возвращением" : L"До скорого", x - 2, y + 64, 760, 76, 56, fg, 2);
+    c.tx(hello ? tr(L"С возвращением", L"Welcome back") : tr(L"До скорого", L"See you soon"), x - 2, y + 64, 760, 76, 56, fg, 2);
     float duration = type == 4 ? 10.f : hello ? 3.5f : 5.f;
     wstring caption = hello       ? dateStr(today(), L"dddd, d MMMM") + L" · " + hourStr(today())
-                      : type == 4 ? fmt(L"Перезапуск через %d с", max(0, (int)ceilf(10 - elapsed)))
-                                  : L"Предпросмотр экрана перезапуска";
+                      : type == 4 ? fmt(tr(L"Перезапуск через %d с", L"Restarting in %d s"), max(0, (int)ceilf(10 - elapsed)))
+                                  : tr(L"Предпросмотр экрана перезапуска", L"Restart preview");
     c.tx(caption, x, y + 156, 560, 32, 20, muted);
 
     c.box(x, y + 224, 384, 4, 2, 0x2cffffff);
     c.box(x, y + 224, 384 * min(1.f, elapsed / duration), 4, 2, ac);
-    c.tx(type == 4 ? L"Esc или щелчок для отмены" : L"Esc или щелчок, чтобы закрыть", x, y + 244, 480, 24,
+    c.tx(type == 4 ? tr(L"Esc или щелчок для отмены", L"Press Esc or click to cancel") : tr(L"Esc или щелчок, чтобы закрыть", L"Press Esc or click to close"), x, y + 244, 480, 24,
          14, muted);
 }
 
@@ -152,12 +179,12 @@ void beginShow(int type, bool withWall = false) {
     showStart = now();
     showHint = showStart + 2800;
     screenLast = 0;
-    showWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, screenClass, L"Teto Desk", WS_POPUP, 0, 0, sw,
+    showWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, screenClass, L"Teto Desk", WS_POPUP, displays::active.rect.left, displays::active.rect.top, sw,
                               sh, nullptr, nullptr, inst, nullptr);
     if (!showWnd) {
         showType = 0;
         stageArt.reset();
-        notify(L"Не удалось открыть просмотр");
+        notify(tr(L"Не удалось открыть просмотр", L"Could not open preview"));
         return;
     }
     if (testing) {
@@ -173,11 +200,7 @@ void beginShow(int type, bool withWall = false) {
 void changeShow(int dir) {
     if (showType != 1) return;
     if (stageWall) {
-        int n = p.custom.empty() ? 3 : 4;
-        int old = choice;
-        choice = (choice + dir + n) % n;
-        motion.onHeroChange(old, choice);
-        if (videoBridge.onSelect) videoBridge.onSelect(choice);
+        stepScene(dir);
         loadStageArt();
     } else
         p.mode = (p.mode + dir + 11) % 11;
@@ -190,7 +213,7 @@ void restartPc() {
     if (!GetSystemDirectoryW(path, MAX_PATH)) return;
     wstring f = wstring(path) + L"\\shutdown.exe";
     if ((INT_PTR)ShellExecuteW(nullptr, L"open", f.c_str(), L"/r /t 0", nullptr, SW_HIDE) <= 32)
-        notify(L"Windows не приняла команду перезагрузки");
+        notify(tr(L"Windows не приняла команду перезагрузки", L"Windows rejected the restart request"));
 }
 
 LRESULT CALLBACK stageProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
@@ -247,7 +270,7 @@ LRESULT CALLBACK stageProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (allowed)
                 restartPc();
             else
-                notify(L"Перезапуск отменён");
+                notify(tr(L"Перезапуск отменён", L"Restart canceled"));
         }
         return 0;
     }

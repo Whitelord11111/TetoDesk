@@ -183,7 +183,7 @@ void start(const wstring &root) {
     ui.root = root;
     shuttingDown = false;
     if (!files.start()) {
-        ui.status = L"Не удалось запустить медиатеку";
+        ui.status = tr(L"Не удалось запустить медиатеку", L"Could not start the media library");
         return;
     }
     files.post([root] {
@@ -191,18 +191,18 @@ void start(const wstring &root) {
         onUI([ok, data = disk.index]() mutable {
             ui.ready = ok;
             if (ok) ui.index = std::move(data);
-            else ui.status = L"Ошибка чтения TSV · запись отключена";
+            else ui.status = tr(L"Ошибка чтения TSV · запись отключена", L"TSV read error · saving disabled");
         });
     });
     if (!network.start()) {
-        ui.status = L"Spotify недоступен · только локально";
+        ui.status = tr(L"Spotify недоступен · только локально", L"Spotify unavailable · local only");
         return;
     }
     network.post([root] {
         bool ok = spotify::config.load(root + L"\\spotify.ini");
         onUI([ok, enabled = spotify::config.enabled()] {
             ui.configured = enabled;
-            if (!ok) ui.status = L"Проверьте настройки Spotify";
+            if (!ok) ui.status = tr(L"Проверьте настройки Spotify", L"Check Spotify settings");
         });
     });
 }
@@ -229,8 +229,8 @@ void configure(wstring client, wstring token) {
         onUI([ok, enabled = cfg.enabled()] {
             ui.busy = false;
             ui.configured = enabled;
-            ui.status = !ok ? L"Ошибка сохранения Spotify" :
-                         enabled ? L"Проверка при следующем лайке" : L"Spotify отключён";
+            ui.status = !ok ? tr(L"Ошибка сохранения Spotify", L"Could not save to Spotify") :
+                         enabled ? tr(L"Проверка при следующем лайке", L"Will check on next like") : tr(L"Spotify отключён", L"Spotify disconnected");
             notify(ui.status);
         });
     });
@@ -252,17 +252,17 @@ bool toggleLike(const Playing &p) {
     ui.index.set(f, liked);
     motion.pulseLike();
     bool sync = ui.configured && !ui.busy && !conflict && spotify::source(track.sourceAumid);
-    ui.status = conflict ? L"Другой ID трека · только локально" :
-                sync ? L"Проверка трека в Spotify" : L"Только локально";
+    ui.status = conflict ? tr(L"Другой ID трека · только локально", L"Different track ID · local only") :
+                sync ? tr(L"Проверка трека в Spotify", L"Checking track on Spotify") : tr(L"Только локально", L"Local only");
     files.post([f, liked, sync, revision] {
         disk.index.set(f, liked);
         if (!disk.save(false)) {
-            onUI([revision] { if (revision == likeRevision) ui.status = L"Изменения только в памяти"; });
+            onUI([revision] { if (revision == likeRevision) ui.status = tr(L"Изменения только в памяти", L"Changes kept in memory"); });
             return;
         }
         if (sync && !shuttingDown) syncTrackLike(f.track, liked);
     });
-    notify(liked ? L"Добавлено в избранное" : L"Удалено из избранного", 1600);
+    notify(liked ? tr(L"Добавлено в избранное", L"Added to favorites") : tr(L"Удалено из избранного", L"Removed from favorites"), 1600);
     return true;
 }
 bool toggleMark(const Playing &p, int at = -1) {
@@ -278,7 +278,7 @@ bool toggleMark(const Playing &p, int at = -1) {
         disk.save(true);
     });
     motion.musicDirty = true;
-    notify((present ? L"Закладка снята · " : L"Закладка добавлена · ") + timeStr(sec), 1600);
+    notify((present ? tr(L"Закладка снята · ", L"Bookmark removed · ") : tr(L"Закладка добавлена · ", L"Bookmark added · ")) + timeStr(sec), 1600);
     return true;
 }
 void openFavorites() {
@@ -289,7 +289,7 @@ void openFavorites() {
         wchar_t system[MAX_PATH]{};
         if (!GetSystemDirectoryW(system, MAX_PATH) ||
             !run(wstring(system) + L"\\notepad.exe", L"\"" + disk.favorites + L"\""))
-            onUI([] { notify(L"Не удалось открыть favorites.tsv"); });
+            onUI([] { notify(tr(L"Не удалось открыть favorites.tsv", L"Could not open favorites.tsv")); });
     });
 }
 void exportPlaylist(const wstring &path) {
@@ -300,8 +300,8 @@ void exportPlaylist(const wstring &path) {
         auto count = int(disk.index.recent.size());
         bool ok = atomicWrite(path, bytes);
         onUI([ok, linked, count] {
-            notify(ok ? fmt(L"Экспорт .m3u · ссылок %d из %d", linked, count)
-                      : L"Не удалось сохранить .m3u");
+            notify(ok ? fmt(tr(L"Экспорт .m3u · ссылок %d из %d", L".m3u export · %d of %d links"), linked, count)
+                      : tr(L"Не удалось сохранить .m3u", L"Could not save .m3u"));
         });
     });
 }
@@ -338,7 +338,7 @@ void ctrl(int code, SeekRequest seek = {}) {
 bool seekTrack(const TrackSnapshot &track, double seconds) {
     if (!sameTrack(track, song) || !song.canSeek || song.duration <= 0 ||
         seconds < 0 || seconds > song.duration) {
-        notify(L"Перемотка недоступна для этого трека");
+        notify(tr(L"Перемотка недоступна для этого трека", L"Seeking unavailable for this track"));
         return false;
     }
     ctrl(24, {track, seconds});
@@ -360,7 +360,7 @@ inline bool endsWithCi(const wstring &s, const wchar_t *suffix) {
 }
 
 inline wstring friendlyExeName(const wstring &exeStem) {
-    if (exeStem.empty()) return L"Аудио Windows";
+    if (exeStem.empty()) return tr(L"Аудио Windows", L"Windows audio");
     if (!_wcsicmp(exeStem.c_str(), L"aimp") || !_wcsicmp(exeStem.c_str(), L"aimp3") ||
         !_wcsicmp(exeStem.c_str(), L"aimp4") || !_wcsicmp(exeStem.c_str(), L"aimp5"))
         return L"AIMP";
@@ -373,7 +373,7 @@ inline wstring friendlyExeName(const wstring &exeStem) {
     if (!_wcsicmp(exeStem.c_str(), L"chrome")) return L"Chrome";
     if (!_wcsicmp(exeStem.c_str(), L"msedge")) return L"Edge";
     if (!_wcsicmp(exeStem.c_str(), L"firefox")) return L"Firefox";
-    if (!_wcsicmp(exeStem.c_str(), L"browser")) return L"Яндекс Браузер";
+    if (!_wcsicmp(exeStem.c_str(), L"browser")) return tr(L"Яндекс Браузер", L"Yandex Browser");
     if (!_wcsicmp(exeStem.c_str(), L"opera")) return L"Opera";
     if (!_wcsicmp(exeStem.c_str(), L"discord")) return L"Discord";
     if (!_wcsicmp(exeStem.c_str(), L"telegram")) return L"Telegram";
@@ -447,7 +447,7 @@ inline void parseWindowTrack(const wstring &rawTitle, const wstring &exeStem,
     wstring appName = friendlyExeName(exeStem);
     if (s.empty() || !_wcsicmp(s.c_str(), exeStem.c_str()) || !_wcsicmp(s.c_str(), appName.c_str())) {
         outTitle = appName;
-        outArtist = L"Аудиопоток Windows";
+        outArtist = tr(L"Аудиопоток Windows", L"Windows audio stream");
         return;
     }
 
@@ -893,7 +893,7 @@ struct Sound {
     Ref<IAudioClient> client;
     Ref<IAudioCaptureClient> cap;
     Ref<IAudioEndpointVolume> volume;
-    wstring label = L"Выход Windows", deviceId;
+    wstring label = tr(L"Выход Windows", L"Windows output"), deviceId;
     int level = 0;
     bool muted = false, fp = false;
     U bytes = 0, channels = 0, rate = 48000, stride = 0;
@@ -950,7 +950,10 @@ struct Sound {
         endpoint();
         if (!volume) return;
         if (set >= 0) volume->SetMasterVolumeLevelScalar(clamp(set / 100.f, 0.f, 1.f), nullptr);
-        if (set == -2) volume->SetMute(!muted, nullptr);
+        if (set == -2) {
+            BOOL current=FALSE;
+            if(SUCCEEDED(volume->GetMute(&current)))volume->SetMute(!current,nullptr);
+        }
         float q = 0;
         BOOL m = FALSE;
         volume->GetMasterVolumeLevelScalar(&q);

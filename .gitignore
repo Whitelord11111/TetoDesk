@@ -22,6 +22,9 @@ zig-out/
 tmp_*
 QA/
 
+# Local agent configuration
+/.agents/
+
 # IDE & OS metadata
 .vs/
 .vscode/

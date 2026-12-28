@@ -22,6 +22,9 @@ struct Tile {
 Tile tiles[NWIN];
 Buttons studioButtons, screenButtons;
 
+// The glass and the magnetic guides use the same inset in physical pixels.
+inline int widgetInset(float z) { return max(1, int(lroundf(z))); }
+
 // Airy smoked obsidian glass card with crisp 1px specular rim so live video breathes behind widgets.
 void glassRect(C &c, float x, float y, float w, float h, float r = 16, bool flat = false) {
     int a = clamp(int(p.opacity * 2.28f), 110, 234);
@@ -114,11 +117,14 @@ void eqBars4(C &c, float x, float cy, bool active, float maxH = 16.f) {
 }
 
 // Recessed pitch-black circular OLED dot-matrix face (frame_04.png).
+bool faceBlink=false;
+bool blinkNow(){return fmodf(phase(),5.3f)<.18f;}
 void face(C &c, float x, float y, float r) {
     c.circle(x, y, r, 0xff050507, 0x26ffffff, 1.2f);
     float u = r / 13.f;
     int mouth = 1 + int(sound.energy * 3.8f);
-    bool blink = fmodf(phase(), 5.3f) < .18f;
+    bool blink = blinkNow();
+    if(c.scope==FACE)faceBlink=blink;
     for (int j = -10; j <= 10; j++)
         for (int i = -11; i <= 11; i++) {
             if (i * i + j * j > 125) continue;
@@ -148,24 +154,52 @@ void face(C &c, float x, float y, float r) {
 
 void tasks(C &c, int x, int y, int w, int rows) {
     if (p.tasks.empty()) {
-        c.tx(L"Список задач пуст", x, y, w, 24, 13, muted, 1);
-        c.tx(L"Нажмите + чтобы добавить", x, y + 22, w, 20, 12, dim);
+        c.tx(tr(L"Список задач пуст", L"No tasks yet"), x, y, w, 24, 13, muted, 1);
+        c.tx(tr(L"Нажмите + чтобы добавить", L"Click + to add one"), x, y + 22, w, 20, 12, dim);
     }
-    for (int i = 0; i < min((int)p.tasks.size(), rows); i++) {
-        float yy = y + 28.f * i + 14.f;
-        bool done = (p.done & (1 << i)) != 0;
-        c.hit(A_TODO + i, x - 4.f, yy - 13.f, w + 8.f, 26.f);
-        float hv = c.hoverT(A_TODO + i);
-        if (hv > 0.01f) c.box(x - 4.f, yy - 13.f, w + 8.f, 26.f, 6, op(fg, int(18 * hv)));
-        c.ic(done ? 0xe73a : 0xe739, x + 8.f, yy, 14, done ? ac : mix(dim, fg, hv));
-        c.tx(p.tasks[i], x + 24.f, yy - 12.f, w - 24.f, 24.f, 13, done ? dim : fg, done ? 0 : 1);
+    auto sorted=agenda::order(p);
+    int first=agenda::firstTask<int(sorted.size())?agenda::firstTask:0;
+    for (int n=0;n<min(rows,int(sorted.size())-first);++n) {
+        int i=sorted[first+n];
+        float yy=y+28.f*n+14.f;
+        bool done=p.done & (1<<i), daily=p.daily & (1<<i);
+        c.hit(A_TODO+i,x-3.f,yy-13,w-50.f,26);
+        float hv=c.hoverT(A_TODO+i);
+        if(hv>.01f)c.box(x-4.f,yy-13,w+8.f,26,7,op(fg,int(18*hv)));
+        c.circle(x+8.f,yy,7,done?ac:0,done?ac:muted,1.3f);
+        if(done)c.ic(0xe73e,x+8.f,yy,9,0xffffffff);
+        c.tx(p.tasks[i],x+23.f,yy-12,w-77.f,24,13,done?dim:fg,done?0:1);
+        if(done)c.line(x+23.f,yy,x+23.f+min(w-78.f,c.measureW(p.tasks[i],13,FONT_UI_MED)),yy,dim);
+        auto control=[&](int id,int icon,float at,U color){
+            c.hit(id,at-13,yy-13,26,26);
+            float hover=c.hoverT(id);
+            if(hover>.01f)c.circle(at,yy,11,op(color,int(32*hover)));
+            c.ic(icon,at,yy,12,mix(color,fg,hover*.45f));
+        };
+        control(A_REPEAT_TASK+i,0xe8ee,x+w-39.f,daily?ac:dim);
+        control(A_DELETE_TASK+i,0xe711,x+w-12.f,done?0xffff5369:muted);
     }
 }
 
-void widget(C &c, int kind, bool demo = false) {
+void globeSnow(C &c,bool demo){
+        // A self-contained snow globe. Only its own tap impulse changes its speed.
+        float snowT = demo ? float(now()%600000)/1000.f : motion.globeSwirlPhase;
+        for(int j=0;j<68;++j){
+            float b=seed(j+7), q=fract(seed(j+103)+snowT*.92f*(.032f+.066f*b));
+            float xx=116*fract(seed(j+19)+.044f*sinf(q*5+j)+.13f*q)-58, yy=116*(1.08f*q-.54f);
+            if(xx*xx+yy*yy>54*54)continue;
+            c.circle(80+xx,72+yy,.5f+1.22f*b,op(fg,int(55+114*sinf(PI*q))));
+        }
+}
+
+void widget(C &c, int kind, bool demo = false, bool staticGlobe = false) {
     c.scope = kind;
     int w = widths[kind], h = heights[kind];
-    glass(c, w, h, kind == FACE ? 18 : 16);
+    if (demo) glass(c, w, h, kind == FACE ? 18 : 16);
+    else {
+        const float z=c.scale, pad=widgetInset(z)/z-1.f;
+        glassRect(c,pad,pad,ceilf(w*z)/z-2*pad,ceilf(h*z)/z-2*pad,kind==FACE?18:16);
+    }
     SYSTEMTIME tm = today();
     switch (kind) {
     case CLOCK:
@@ -195,15 +229,10 @@ void widget(C &c, int kind, bool demo = false) {
         break;
     }
     case FACE: {
-        // SIGNAL/04 Hardware OLED + Side-A Cassette Deck (frame_04.png).
-        // Top hardware status bar: red tally dot + SIGNAL/04 + white pill active tab
-        c.radialGlow(16.f, 21.f, 6.f, op(ac, 110));
-        c.circle(16.f, 21.f, 2.5f, ac);
-        c.mono(L"SIGNAL/04", 23.f, 11.f, 66.f, 20.f, 10.f, 0xd8ededed);
-
-        const wchar_t *labels[] = {L"Лицо", L"Пульс", L"Волны", L"Ноты", L"Часы", L"Трек"};
-        float tabW = 36.f;
-        float tabStart = 92.f;
+        const wchar_t *labels[] = {tr(L"Лицо", L"Face"), tr(L"Пульс", L"Pulse"), tr(L"Волны", L"Waves"), tr(L"Ноты", L"Notes"), tr(L"Часы", L"Clock"), tr(L"Трек", L"Track")};
+        // Leave the expand button its full 32px hit area and a 2px gap.
+        constexpr float tabStart = 12.f;
+        const float tabW = (w - tabStart - 36.f) / 6.f;
         float targetX = tabStart + p.signal * tabW;
         if (demo || motion.instant) {
             motion.faceTabX = motion.faceTabTarget = targetX;
@@ -243,8 +272,8 @@ void widget(C &c, int kind, bool demo = false) {
             c.circle(u, v, 4.5f + sound.energy * 7, ac);
             break;
         case 3: {
-            const wchar_t *notes[] = {L"До",  L"До♯",  L"Ре",    L"Ре♯", L"Ми",  L"Фа",
-                                      L"Фа♯", L"Соль", L"Соль♯", L"Ля",  L"Ля♯", L"Си"};
+            const wchar_t *notes[] = {tr(L"До", L"C"),  tr(L"До♯", L"C♯"),  tr(L"Ре", L"D"),    tr(L"Ре♯", L"D♯"), tr(L"Ми", L"E"),  tr(L"Фа", L"F"),
+                                      tr(L"Фа♯", L"F♯"), tr(L"Соль", L"G"), tr(L"Соль♯", L"G♯"), tr(L"Ля", L"A"),  tr(L"Ля♯", L"A♯"), tr(L"Си", L"B")};
             const int keys[] = {0, 2, 4, 5, 7, 9, 11};
             int which = demo ? 9 : (sound.energy > .005f ? sound.note : -1);
             for (int j = 0; j < 7; j++) {
@@ -261,7 +290,7 @@ void widget(C &c, int kind, bool demo = false) {
             break;
         case 5:
             album(c, u - 28, v - 40, 56, 10);
-            c.tx(song.title.empty() ? L"Нет трека" : song.title, u - 46, v + 20, 92, 20, 11.5f, fg, 1, 1);
+            c.tx(song.title.empty() ? tr(L"Нет трека", L"No track") : song.title, u - 46, v + 20, 92, 20, 11.5f, fg, 1, 1);
             c.arc(u, v, 56, -90, 360 * fraction(), ac, 2);
             break;
         }
@@ -301,10 +330,8 @@ void widget(C &c, int kind, bool demo = false) {
             c.tx(scene[p.mode], 166, 136, 150, 22, 11.5f, muted, 0, 1);
         }
 
-        // Bottom hardware strip: studio mark + WASAPI spec on left, visualizer mode arrows on right
         c.line(16.f, 171.f, w - 16.f, 171.f, 0x12ffffff, 1.f);
         c.tetoMark(16.f, 185.f, 16.f, ac);
-        c.mono(L"04 · WASAPI · 60Hz", 40.f, 183.f, 160.f, 20.f, 10.f, 0x5cffffff);
         miniBtn(c, A_VISPREV, 274.f, 193.f, 0xe76b, false, 12);
         miniBtn(c, A_VISNEXT, 308.f, 193.f, 0xe76c, false, 12);
         break;
@@ -316,19 +343,19 @@ void widget(C &c, int kind, bool demo = false) {
         for (int i = 0; i < 2; i++) {
             int val = i ? memVal : cpuVal;
             float yy = 16.f + i * 38.f;
-            c.tx(i ? L"ОЗУ" : L"ЦП", 16, yy, 64, 20, 12.5f, muted, 1);
+            c.tx(i ? tr(L"ОЗУ", L"RAM") : tr(L"ЦП", L"CPU"), 16, yy, 64, 20, 12.5f, muted, 1);
             c.mono(num(val) + L"%", w - 76.f, yy, 60, 20, 13, fg, 2);
             c.box(16, yy + 24, w - 32.f, 5, 2.5f, 0x1effffff);
             c.box(16, yy + 24, (w - 32.f) * clamp(val * .01f, 0.f, 1.f), 5, 2.5f, i ? muted : ac);
         }
         c.line(16, 92, w - 16.f, 92, edge);
-        c.tx(L"Память", 16, 98, 96, 18, 11.5f, dim);
-        c.mono(fmt(L"%.1f МБ", appMb), w - 104.f, 98, 88, 18, 11.5f, muted, 2);
+        c.tx(tr(L"Память", L"Memory"), 16, 98, 96, 18, 11.5f, dim);
+        c.mono(fmt(tr(L"%.1f МБ", L"%.1f MB"), appMb), w - 104.f, 98, 88, 18, 11.5f, muted, 2);
         break;
     }
     case WEATHER:
         c.hit(A_CITY, 0, 0, w, h);
-        c.tx(p.city.empty() ? L"Погода" : p.city, 16, 14, w - 52.f, 20, 13, muted, 1);
+        c.tx(p.city.empty() ? tr(L"Погода", L"Weather") : p.city, 16, 14, w - 52.f, 20, 13, muted, 1);
         c.ic(weather.code < 0     ? 0xe707
              : weather.code == 0  ? 0xe706
              : weather.code <= 3  ? 0xe753
@@ -345,7 +372,7 @@ void widget(C &c, int kind, bool demo = false) {
         ULARGE_INTEGER a;
         a.LowPart = utc.dwLowDateTime;
         a.HighPart = utc.dwHighDateTime;
-        const wchar_t *cities[] = {L"Местное", L"Токио", L"UTC"};
+        const wchar_t *cities[] = {tr(L"Местное", L"Local"), tr(L"Токио", L"Tokyo"), L"UTC"};
         for (int i = 0; i < 3; i++) {
             float x = 56.f + 104.f * i;
             SYSTEMTIME ct = tm;
@@ -362,26 +389,27 @@ void widget(C &c, int kind, bool demo = false) {
         break;
     }
     case CALENDAR: {
-        c.tx(dateStr(tm, L"MMMM yyyy"), 16, 14, w - 32.f, 26, 15, fg, 1);
-        c.line(16, 44, w - 16.f, 44, edge);
-        SYSTEMTIME month = tm;
-        month.wDay = 1;
-        FILETIME ft;
-        SystemTimeToFileTime(&month, &ft);
-        FileTimeToSystemTime(&ft, &month);
-        int d = (month.wDayOfWeek + 6) % 7;
-        int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-        int yr = tm.wYear;
-        if (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0)) days[1]++;
-        const wchar_t *wd[] = {L"Пн", L"Вт", L"Ср", L"Чт", L"Пт", L"Сб", L"Вс"};
+        auto current=tm;
+        auto month=demo || !agenda::month.wYear ? agenda::offset(tm,0):agenda::month;
+        c.hit(A_TODAY,10,8,168,34);
+        c.tx(dateStr(month,L"MMMM yyyy"),16,10,w-90.f,28,15,fg,1);
+        miniBtn(c,A_MONTH_BACK,w-56.f,24,0xe76b,false,12);
+        miniBtn(c,A_MONTH_NEXT,w-22.f,24,0xe76c,false,12);
+        c.line(16,44,w-16.f,44,edge);
+        int d=(month.wDayOfWeek+6)%7;
+        const wchar_t *wd[] = {tr(L"Пн", L"Mo"), tr(L"Вт", L"Tu"), tr(L"Ср", L"We"), tr(L"Чт", L"Th"), tr(L"Пт", L"Fr"), tr(L"Сб", L"Sa"), tr(L"Вс", L"Su")};
         for (int i = 0; i < 7; i++)
-            c.tx(wd[i], 16 + i * 32.f, 52, 32, 20, 11.5f, dim, 0, 1);
-        for (int i = 1; i <= days[tm.wMonth - 1]; i++) {
+            c.tx(wd[i], 16 + i * 32.f, 49, 32, 20, 11.5f, i>=5?0xffff99a8:muted, 0, 1);
+        for (int i = 1; i <= agenda::days(month); i++) {
             int cell = d + i - 1;
             float cx = 16.f + (cell % 7) * 32.f, cy = 76.f + (cell / 7) * 28.f;
-            bool td = i == tm.wDay;
-            if (td) c.circle(cx + 16.f, cy + 12.f, 12.f, ac);
-            c.mono(num(i), cx, cy, 32, 24, 12, td ? 0xffffffff : cell % 7 >= 5 ? muted : fg, 1);
+            bool td=i==current.wDay && month.wYear==current.wYear && month.wMonth==current.wMonth;
+            int id=A_DAY+i;
+            c.hit(id,cx,cy-2,32,28);
+            if(td)c.circle(cx+16,cy+10,12,ac);
+            else if(c.hoverT(id)>.01f)c.circle(cx+16,cy+10,12,op(ac,int(c.hoverT(id)*70)));
+            c.mono(num(i),cx,cy-2,32,24,12,td?0xffffffff:cell%7>=5?0xffff99a8:fg,1);
+            if(!demo && !agenda::notes[i].empty())c.circle(cx+16,cy+21,2.1f,td?fg:ac);
         }
         break;
     }
@@ -407,37 +435,39 @@ void widget(C &c, int kind, bool demo = false) {
             }
         }
         c.circle(83, 66, 2.f, op(ac, int(120 + 135 * lt)));
-        float snowT = demo ? phase() : motion.globeSwirlPhase;
-        ambient(c, 2, 22, 14, 116, 116, snowT);
         c.g.Restore(st);
         c.arc(80, 72, 50, 206, 46, 0x52ffffff, 2.f);
         c.box(40, 128, 80, 20, 6, surfRaised, edgeHi);
         c.mono(L"Teto 04", 40, 128, 80, 20, 11, muted, 1);
+        if(!staticGlobe)globeSnow(c,demo);
         break;
     }
     case FOCUS: {
         int left = focusLeft();
         int total = max(60, p.focus * 60);
         float prog = 1.f - clamp(float(left) / float(total), 0.f, 1.f);
-        c.tx(L"Фокус", 16, 14, 100, 18, 12.5f, muted, 1);
-        c.mono(num(p.focus) + L" мин", w - 92.f, 14, 76, 18, 11.5f, dim, 2);
+        c.tx(tr(L"Фокус", L"Focus"), 16, 14, 100, 18, 12.5f, muted, 1);
+        c.mono(num(p.focus) + tr(L" мин", L" min"), w - 92.f, 14, 76, 18, 11.5f, dim, 2);
         c.mono(timeStr(left), 16, 34, w - 32.f, 38, 34, fg);
         c.box(16, 74, w - 32.f, 3, 1.5f, 0x1effffff);
         if (prog > 0.002f) c.box(16, 74, (w - 32.f) * prog, 3, 1.5f, ac);
-        c.btn(A_FOCUS, 16, 86, 162, 32, focusEnd ? L"Пауза" : L"Старт", focusEnd ? 0xe769 : 0xe768, 1);
+        c.btn(A_FOCUS, 16, 86, 162, 32, focusEnd ? tr(L"Пауза", L"Pause") : tr(L"Старт", L"Start"), focusEnd ? 0xe769 : 0xe768, 1);
         c.btn(A_RESET_TIME, 186, 86, 38, 32, L"", 0xe72c, 0);
         break;
     }
     case NOTES:
-        c.tx(L"Задачи", 16, 12, 160, 26, 15, fg, 1);
+        c.tx(tr(L"Задачи", L"Tasks"),16,12,96,26,15,fg,1);
+        c.btn(A_NEW_DAILY,w-158.f,12,114,26,tr(L"Ежедневно",L"Daily"),0xe8ee,0);
         miniBtn(c, A_NEW_TASK, w - 24.f, 25.f, 0xe710, false, 14);
         tasks(c, 16, 44, w - 32, 4);
-        c.tx(L"Все задачи в острове", 16, h - 24.f, w - 32.f, 16, 11, dim);
+        c.tx(tr(L"Повтор по дням",L"Repeat daily"),35,h-23.f,134,17,11,muted);
+        c.ic(0xe8ee,22,h-14.f,11,ac);
+        if(p.tasks.size()>4)c.btn(A_TASK_PAGE,w-92.f,h-26.f,80,23,agenda::firstTask?tr(L"Назад",L"Back"):tr(L"Ещё",L"More"),0,0);
         break;
     }
 }
 
-wstring foreName = L"Рабочий стол";
+wstring foreName = tr(L"Рабочий стол", L"Desktop");
 vector<DockApp> dockOverflow;
 vector<wstring> openAppOrder;
 struct LeavingIcon {
@@ -459,8 +489,8 @@ DockLayout makeDockLayout(const vector<DockApp> &fixed, const vector<DockApp> &r
     L result;
     overflow.clear();
     bool compactRight = barMode && available > 920.f;
-    float effAvailable = compactRight ? (available - 500.f) : available;
-    int service = compactRight ? 3 : 5;
+    float effAvailable = compactRight ? (available - 624.f) : available;
+    int service = compactRight ? 3 : 7;
     // Reserve space for service buttons and up to four separators (plus wings in full-width bar mode).
     int capacity = clamp(int((effAvailable - 32 - 2 * L::PAD - 4 * L::GAP) / L::STEP), service + 1, DOCK_SLOTS);
     struct Entry {
@@ -507,7 +537,9 @@ DockLayout makeDockLayout(const vector<DockApp> &fixed, const vector<DockApp> &r
     if (!overflow.empty()) result.add(A_OVERFLOW, L":more", !hadOpen);
     result.add(A_TRASH, L":trash", true);
     if (!compactRight) {
-        result.add(A_SYSTRAY, L":tray", true);
+        result.add(A_MIXER,L":volume",true);
+        result.add(A_NETWORK,L":network");
+        result.add(A_SYSTRAY, L":tray");
         result.add(A_SHOW_DESKTOP, L":desktop");
     }
     result.finish();
@@ -549,9 +581,18 @@ int dockWidth() {
 }
 
 const wstring &dockLabel(int id) {
-    static const wstring studio = L"Teto Desk", start = L"Пуск", config = L"Настроить док",
-                         trash = L"Корзина", desk = L"Свернуть все окна", more = L"Другие приложения", none;
+    static const wstring labels[2][6] = {
+        {L"Teto Desk", L"Пуск", L"Настроить док", L"Корзина", L"Свернуть все окна", L"Другие приложения"},
+        {L"TetoDesk", L"Start", L"Dock settings", L"Recycle Bin", L"Minimize all windows", L"More apps"}};
+    const auto &[studio,start,config,trash,desk,more]=labels[english?1:0];
+    static const wstring none;
     static wstring trayTip;
+    static const wstring soundTips[]={L"Микшер громкости",L"Volume mixer"};
+    static const wstring networkTips[]={L"Сеть и Интернет",L"Network and Internet"};
+    static const wstring kbdTips[]={L"Сменить раскладку",L"Switch keyboard layout"};
+    if(id==A_MIXER)return soundTips[english?1:0];
+    if(id==A_NETWORK)return networkTips[english?1:0];
+    if(id==A_SWITCH_KBD)return kbdTips[english?1:0];
     if (auto *app = dockApp(id)) return app->name;
     if (id == A_SYSTRAY || id == A_SYSTRAY_BAR) {
         trayTip = systray::buttonTooltip();
@@ -582,10 +623,10 @@ void drawAppIcon(C &c, const DockIcon *icon, float x, float y, float size, float
 inline wstring ruWindowCount(int n) {
     int m100 = abs(n) % 100;
     int m10 = m100 % 10;
-    const wchar_t *unit = L"окон";
+    const wchar_t *unit = tr(L"окон", L"windows");
     if (m100 < 11 || m100 > 14) {
-        if (m10 == 1) unit = L"окно";
-        else if (m10 >= 2 && m10 <= 4) unit = L"окна";
+        if (m10 == 1) unit = tr(L"окно", L"window");
+        else if (m10 >= 2 && m10 <= 4) unit = tr(L"окна", L"windows");
     }
     return num(n) + L" " + unit;
 }
@@ -649,7 +690,7 @@ inline void paintWinPeek(C &c, const DockApp &app, int w, int h, int hotId, floa
     c.tx(cntLbl, badgeX, 12.f, cw, 20.f, 10.5f, fg, 1, 1);
 
     float nameW = max(48.f, badgeX - 46.f);
-    c.tx(app.name.empty() ? L"Приложение" : app.name, 42.f, 10.f, nameW, 24.f, 13.f, fg, 1);
+    c.tx(app.name.empty() ? tr(L"Приложение", L"Application") : app.name, 42.f, 10.f, nameW, 24.f, 13.f, fg, 1);
 
     c.line(14.f, float(WinPeekMetrics::HEADER_H), float(w - 14), float(WinPeekMetrics::HEADER_H), 0x18ffffff, 1.f);
 
@@ -683,7 +724,7 @@ inline void paintWinPeek(C &c, const DockApp &app, int w, int h, int hotId, floa
         c.circle(dotX, y + rh * .5f, isFg ? 3.f : 2.3f, isFg ? ac : (isMin ? dim : 0x98ffffff));
 
         wstring title = win.title.empty() ? app.name : win.title;
-        if (isMin && title.size() < 42) title += L" · свёрнуто";
+        if (isMin && title.size() < 42) title += tr(L" · свёрнуто", L" · minimized");
         c.tx(title, rx + 26.f, y, rw - 62.f, rh, 12.f,
              rowHot || isFg ? fg : (isMin ? muted : 0xe0ededed), isFg ? 1 : 0);
 
@@ -695,17 +736,17 @@ inline void paintWinPeek(C &c, const DockApp &app, int w, int h, int hotId, floa
         y += rh + float(WinPeekMetrics::ROW_GAP);
     }
     if (winCount > WinPeekMetrics::MAX_ROWS) {
-        c.mono(fmt(L"+ ещё %d", winCount - WinPeekMetrics::MAX_ROWS), float(WinPeekMetrics::PAD + 6), y,
+        c.mono(fmt(tr(L"+ ещё %d", L"+ %d more"), winCount - WinPeekMetrics::MAX_ROWS), float(WinPeekMetrics::PAD + 6), y,
                rw - 12.f, 18.f, 10.5f, dim);
     }
 
     // Footer: contextual action hint
     float footY = float(h - WinPeekMetrics::FOOTER_H - 2);
     c.line(14.f, footY, float(w - 14), footY, 0x16ffffff, 1.f);
-    wstring hint = L"ЛКМ — выбрать окно · × — закрыть";
-    if (hotId == A_PEEK_NEW) hint = L"Открыть новое окно";
-    else if (hotId == A_PEEK_PIN) hint = isPinned ? L"Открепить из дока" : L"Закрепить в доке";
-    else if (hotId >= A_PEEK_CLOSE && hotId < A_PEEK_CLOSE + shown) hint = L"Закрыть это окно";
+    wstring hint = tr(L"ЛКМ — выбрать окно · × — закрыть", L"Click to select · × to close");
+    if (hotId == A_PEEK_NEW) hint = tr(L"Открыть новое окно", L"Open new window");
+    else if (hotId == A_PEEK_PIN) hint = isPinned ? tr(L"Открепить из дока", L"Unpin from dock") : tr(L"Закрепить в доке", L"Pin to dock");
+    else if (hotId >= A_PEEK_CLOSE && hotId < A_PEEK_CLOSE + shown) hint = tr(L"Закрыть это окно", L"Close this window");
     c.tx(hint, 14.f, footY, float(w - 28), float(WinPeekMetrics::FOOTER_H), 11.f, dim);
     c.alpha = prevA;
 }
@@ -785,7 +826,7 @@ struct WinPeekWindow {
     }
 
     void syncIfOpen(const DockApp &updated) {
-        if (!visible || appKey != updated.key) return;
+        if (!visible || btns.down>=0 || appKey != updated.key) return;
         if (updated.windows.empty()) {
             hide();
             return;
@@ -794,6 +835,9 @@ struct WinPeekWindow {
                         app.windows.size() != updated.windows.size());
         for (size_t i = 0; !changed && i < updated.windows.size(); ++i)
             changed = (app.windows[i].handle != updated.windows[i].handle ||
+                       app.windows[i].ownerPid != updated.windows[i].ownerPid ||
+                       app.windows[i].pid != updated.windows[i].pid ||
+                       app.windows[i].core != updated.windows[i].core ||
                        app.windows[i].title != updated.windows[i].title);
         if (changed) {
             app = updated;
@@ -891,23 +935,35 @@ void dock(C &c, int w, int h, bool demo = false, bool forceBar = false) {
             c.mono(hourStr(tm), rx, capTop + 3.f, 74.f, barH * .5f, 11.5f, fg, 2);
             c.tx(dateStr(tm, L"d MMM"), rx, capTop + barH * .46f, 74.f, barH * .48f, 10.f, muted, 0, 2);
 
-            // Live Keyboard Layout pill (RU / EN)
+            // Live Keyboard Layout pill (RU / EN) — click to cycle installed Windows layouts
             rx -= 36.f;
+            c.hit(A_SWITCH_KBD, rx - 2.f, capTop + 3.f, 34.f, barH - 6.f);
+            float khv = c.hoverT(A_SWITCH_KBD);
+            float kpr = c.pressT(A_SWITCH_KBD);
             wstring lang = demo ? L"RU" : keyboardLang();
-            c.box(rx, capTop + (barH - 22.f) * .5f, 30.f, 22.f, 6.f, surfRaised, edge);
-            c.mono(lang, rx, capTop, 30.f, barH, 10.5f, fg, 1);
+            float kpy = capTop + (barH - 22.f) * .5f + kpr * 0.8f;
+            c.box(rx, kpy, 30.f, 22.f, 6.f,
+                  mix(surfRaised, surfRaisedHi, khv),
+                  mix(edge, op(ac, 185), khv));
+            c.mono(lang, rx, capTop + kpr * 0.8f, 30.f, barH, 10.5f, mix(fg, 0xffffffff, khv), 1);
 
             // Volume + mute toggle
             rx -= 58.f;
-            c.hit(A_MUTE, rx, capTop + 3.f, 52.f, barH - 6.f);
-            float vhv = c.hoverT(A_MUTE);
+            c.hit(A_MUTE, rx, capTop + 3.f, 24.f, barH - 6.f);
+            c.hit(A_MIXER, rx+24.f, capTop+3.f, 32.f, barH-6.f);
+            float vhv = max(c.hoverT(A_MUTE),c.hoverT(A_MIXER));
             if (vhv > 0.02f) c.box(rx, capTop + 4.f, 52.f, barH - 8.f, 7.f, op(fg, int(18 * vhv)));
             c.ic(sound.muted ? 0xe74f : 0xe767, rx + 14.f, baseY, 13.f, sound.muted ? ac : muted);
             int volV = motion.numsInit ? int(lroundf(motion.dispVol)) : sound.level;
             c.mono(num(volV) + L"%", rx + 24.f, capTop, 28.f, barH, 10.5f, fg);
 
             // System Tray chevron button (right beside Volume — identical muscle memory to Windows 11!)
-            if (rightSpace > 246.f) {
+            if(rightSpace>240.f){
+                rx-=34;
+                c.hit(A_NETWORK,rx,capTop+3,32,barH-6);
+                c.ic(0xe774,rx+16,baseY,15,mix(muted,fg,c.hoverT(A_NETWORK)));
+            }
+            if (rightSpace > 280.f) {
                 rx -= 38.f;
                 bool trayOpen = systray::isAnyOpen();
                 trayBarBtnX = rx + 16.f;
@@ -1068,6 +1124,9 @@ void dock(C &c, int w, int h, bool demo = false, bool forceBar = false) {
                 for (int g : {-1, 1})
                     c.box(x + v * size * .22f - d * .5f, cy + g * size * .22f - d * .5f, d, d, 3,
                           (v == 1 && g == 1) ? ac : fg);
+        } else if(id==A_MIXER || id==A_NETWORK){
+            c.ic(id==A_NETWORK?0xe774:sound.muted?0xe74f:0xe767,x,cy,size*.57f,
+                 id==A_MIXER && sound.muted?ac:mix(muted,fg,max(hv,z)));
         } else if (id == A_SYSTRAY) {
             bool trayOpen = systray::isAnyOpen();
             trayRailBtnX = x;
@@ -1271,8 +1330,8 @@ void island(C &c, float t, int canvasW, bool demo = false) {
     float lyricFade = 1.f;
     bool hasLyric = false;
     if (demo && p.lyrics && song.playing) {
-        curLyric = L"Кружится мир в неоновых огнях…";
-        nextLyric = L"И ветер уносит голоса в ночь";
+        curLyric = tr(L"Кружится мир в неоновых огнях…", L"City lights spin in the dark…");
+        nextLyric = tr(L"И ветер уносит голоса в ночь", L"Voices drift away at night");
         hasLyric = true;
     } else if (!demo && p.lyrics && song.playing && !paused) {
         hasLyric = lyrics::engine.activeLine(song.elapsed(), curLyric, nextLyric, lyricFade);
@@ -1285,11 +1344,15 @@ void island(C &c, float t, int canvasW, bool demo = false) {
     float ox = (canvasW - curW) * .5f;
     auto tm = today();
 
-    // Main top-fused smoked obsidian notch card
-    c.notchFade(ox, 0.f, curW, curH, curR, 0xf008090c, 0xf20d0a0c, true);
+    // Main top-fused smoked obsidian notch card (or full floating rounded pill when p.floating == 1)
+    if(p.floating) {
+        curR=MotionEngine::lerp(17.f,24.f,t);
+        c.fade(ox,0,curW,curH,curR,0xf008090c,0xf20d0a0c,true);
+    } else c.notchFade(ox, 0.f, curW, curH, curR, 0xf008090c, 0xf20d0a0c, true);
     auto clipSt = c.g.Save();
     GraphicsPath clipPath;
-    notchPath(clipPath, ox, 0.f, curW, curH, curR);
+    if(p.floating)roundPath(clipPath,ox,0,curW,curH,curR);
+    else notchPath(clipPath, ox, 0.f, curW, curH, curR);
     c.g.SetClip(&clipPath, CombineModeIntersect);
 
     // Subtle crimson/ambient bottom warm glow inside expanded notch (frame_07 / frame_08)
@@ -1397,18 +1460,20 @@ void island(C &c, float t, int canvasW, bool demo = false) {
             c.tx(sound.label, x0 + 46.f, 192.f, 220.f, 24.f, 11.5f, 0xff8e8e95);
             seekbar(c, A_VOLUME, x0 + 292.f, 204.f, 108.f, sound.muted ? 0.f : sound.level / 100.f);
         } else if (isTab == 1) {
-            for (int j = 0; j < 3; j++) {
-                float sx = x0 + 20.f + 132.f * j;
-                c.hit(A_SELECT + j, sx, 20.f, 120.f, 132.f);
+            // 3x2 compact gallery for all 6 built-in scenes inside the Dynamic Island
+            for (int j = 0; j < BUILTIN_BG; j++) {
+                float sx = x0 + 20.f + 132.f * (j % 3);
+                float sy = 14.f + 78.f * (j / 3);
+                c.hit(A_SELECT + j, sx, sy, 120.f, 70.f);
                 float hv = c.hoverT(A_SELECT + j);
-                c.img(preview(j), sx, 20.f, 120.f, 104.f, 10);
-                c.box(sx, 20.f, 120.f, 104.f, 10, 0, p.bg == j ? ac : mix(0x22ffffff, 0x44ffffff, hv),
+                c.img(preview(j), sx, sy, 120.f, 52.f, 8);
+                c.box(sx, sy, 120.f, 52.f, 8, 0, p.bg == j ? ac : mix(0x22ffffff, 0x44ffffff, hv),
                       p.bg == j ? 1.8f : 1.f);
-                c.tx(tit[j], sx, 130.f, 120.f, 20.f, 12, p.bg == j ? fg : muted, p.bg == j ? 1 : 0, 1);
+                c.tx(tit[j], sx, sy + 53.f, 120.f, 17.f, 11, p.bg == j ? fg : muted, p.bg == j ? 1 : 0, 1);
             }
-            c.btn(A_PAUSE, x0 + 20.f, 174.f, 184.f, 38.f, paused ? L"Продолжить" : L"Пауза",
+            c.btn(A_PAUSE, x0 + 20.f, 178.f, 184.f, 36.f, paused ? tr(L"Продолжить", L"Resume") : tr(L"Пауза", L"Pause"),
                   paused ? 0xe768 : 0xe769, 0);
-            c.btn(A_FULL, x0 + 220.f, 174.f, 184.f, 38.f, L"На весь экран", 0xe740, 1);
+            c.btn(A_FULL, x0 + 220.f, 178.f, 184.f, 36.f, tr(L"На весь экран", L"Fullscreen"), 0xe740, 1);
         } else if (isTab == 2) {
             int left = focusLeft();
             int total = max(60, p.focus * 60);
@@ -1416,31 +1481,33 @@ void island(C &c, float t, int canvasW, bool demo = false) {
             float rcx = x0 + 84.f, rcy = 90.f;
             c.circle(rcx, rcy, 44.f, 0xff0b0c10, 0x22ffffff, 3.f);
             c.arc(rcx, rcy, 44.f, -90.f, 360.f * max(0.02f, prog), ac, 3.f);
-            c.mono(num(p.focus) + L"м", rcx - 28.f, rcy - 12.f, 56.f, 24.f, 13, muted, 1);
-            c.tx(L"Сеанс фокуса", x0 + 156.f, 44.f, 232.f, 20.f, 13, muted);
+            c.mono(num(p.focus) + tr(L"м", L"m"), rcx - 28.f, rcy - 12.f, 56.f, 24.f, 13, muted, 1);
+            c.tx(tr(L"Сеанс фокуса", L"Focus session"), x0 + 156.f, 44.f, 232.f, 20.f, 13, muted);
             c.mono(timeStr(left), x0 + 154.f, 66.f, 240.f, 58.f, 46, fg);
-            c.btn(A_FOCUS, x0 + 20.f, 174.f, 204.f, 38.f, focusEnd ? L"Пауза" : L"Старт",
+            c.btn(A_FOCUS, x0 + 20.f, 174.f, 204.f, 38.f, focusEnd ? tr(L"Пауза", L"Pause") : tr(L"Старт", L"Start"),
                   focusEnd ? 0xe769 : 0xe768, 1);
             c.btn(A_RESET_TIME, x0 + 234.f, 174.f, 44.f, 38.f, L"", 0xe72c, 0);
-            c.btn(A_FOCUS_LEN, x0 + 288.f, 174.f, 116.f, 38.f, num(p.focus) + L" мин", 0, 0);
+            c.btn(A_FOCUS_LEN, x0 + 288.f, 174.f, 116.f, 38.f, num(p.focus) + tr(L" мин", L" min"), 0, 0);
         } else if (isTab == 3) {
-            tasks(c, int(x0 + 20), 18, 384, 5);
-            c.btn(A_NEW_TASK, x0 + 20.f, 178.f, 186.f, 34.f, L"Добавить", 0xe710, 1);
-            c.btn(A_CLEAR_TASK, x0 + 218.f, 178.f, 186.f, 34.f, L"Убрать готовые", 0, 0);
+            tasks(c,int(x0+20),14,384,4);
+            c.btn(A_NEW_DAILY,x0+20,134,186,32,tr(L"Ежедневно",L"Daily"),0xe8ee,0);
+            if(p.tasks.size()>4)c.btn(A_TASK_PAGE,x0+218,134,186,32,agenda::firstTask?tr(L"Назад",L"Back"):tr(L"Ещё",L"More"),0,0);
+            c.btn(A_NEW_TASK, x0 + 20.f, 178.f, 186.f, 34.f, tr(L"Добавить", L"Add"), 0xe710, 1);
+            c.btn(A_CLEAR_TASK, x0 + 218.f, 178.f, 186.f, 34.f, tr(L"Убрать разовые ✓", L"Clear done once"), 0, 0);
         } else {
             // Tab 4: In-Memory Clipboard History («Буфер обмена»)
             auto &clips = island2::state.clips;
             c.ic(0xe77f, x0 + 28.f, 27.f, 14.f, ac);
-            c.tx(L"Буфер обмена", x0 + 44.f, 16.f, 160.f, 22.f, 14.f, fg, 1);
+            c.tx(tr(L"Буфер обмена", L"Clipboard"), x0 + 44.f, 16.f, 160.f, 22.f, 14.f, fg, 1);
             c.mono(fmt(L"%d / %d", int(clips.size()), int(island2::State::MAX_CLIPS)), x0 + 188.f, 16.f, 64.f, 22.f,
                    11.5f, dim);
             if (!clips.empty()) {
-                c.btn(A_CLIP_CLEAR, x0 + 312.f, 14.f, 92.f, 26.f, L"Очистить", 0, 0);
+                c.btn(A_CLIP_CLEAR, x0 + 312.f, 14.f, 92.f, 26.f, tr(L"Очистить", L"Clear"), 0, 0);
             }
             if (clips.empty()) {
-                c.tx(L"Копируйте текст (Ctrl+C) — история появится здесь", x0 + 20.f, 88.f, 384.f, 24.f, 12.5f, muted,
+                c.tx(tr(L"Копируйте текст (Ctrl+C) — история появится здесь", L"Copy text (Ctrl+C) to see it here"), x0 + 20.f, 88.f, 384.f, 24.f, 12.5f, muted,
                      0, 1);
-                c.tx(L"Хранится только в памяти, на диск не пишется", x0 + 20.f, 114.f, 384.f, 20.f, 11.5f, dim, 0, 1);
+                c.tx(tr(L"Хранится только в памяти, на диск не пишется", L"In memory only. Nothing written to disk."), x0 + 20.f, 114.f, 384.f, 20.f, 11.5f, dim, 0, 1);
             } else {
                 int showN = min(5, int(clips.size()));
                 for (int i = 0; i < showN; ++i) {
@@ -1464,8 +1531,8 @@ void island(C &c, float t, int canvasW, bool demo = false) {
     }
 
     c.g.Restore(clipSt);
-    // Crisp outer specular rim on left, bottom curves, and right (top edge stays flush to screen bezel)
-    {
+    // Crisp outer specular rim (top edge flush to screen bezel when docked, clean rounded pill rim when floating)
+    if (!p.floating) {
         GraphicsPath rim;
         float rBot = min({curR, curW * .5f, curH});
         float d = rBot * 2.f;
@@ -1476,6 +1543,9 @@ void island(C &c, float t, int canvasW, bool demo = false) {
         rim.AddLine(ox + curW - 0.5f, curH - rBot, ox + curW - 0.5f, 0.f);
         Pen rimPen(Color(c.ca(0x2cffffff)), 1.f);
         c.g.DrawPath(&rimPen, &rim);
+    } else {
+        c.box(ox + 0.5f, 0.5f, curW - 1.f, curH - 1.f, curR, 0, 0x33ffffff, 1.f);
+        c.hairlineTop(ox + 1.f, 0.5f, curW - 2.f, curR, 0x26ffffff);
     }
 
     // Detached floating dark glass pill tab bar (282x36, 5 tabs + Pin + Collapse)
@@ -1549,11 +1619,14 @@ void topBar(C &c, int id) {
     } else {
         miniBtn(c, A_MUTE, 22, 18, sound.muted ? 0xe74f : 0xe767, false, 14);
         int vol = motion.numsInit ? int(lroundf(motion.dispVol)) : sound.level;
-        int mem = motion.numsInit ? int(lroundf(motion.dispMem)) : load.mem;
         c.mono(num(vol) + L"%", 40, 0, 38, float(h), 12, fg);
-        c.hit(A_TAB + 6, 82, 0, 84, float(h));
-        c.ic(0xe9d2, 94, 18, 14, muted);
-        c.mono(num(mem) + L"%", 108, 0, 44, float(h), 12, fg);
+        c.hit(A_MIXER,38,0,42,float(h));
+        c.hit(A_NETWORK,80,0,36,float(h));
+        c.ic(0xe774,98,18,14,mix(muted,fg,c.hoverT(A_NETWORK)));
+        c.hit(A_SWITCH_KBD, 113, 0, 41, float(h));
+        float khv = c.hoverT(A_SWITCH_KBD);
+        if (khv > 0.02f) c.box(117, 6, 33, float(h - 12), 6, op(fg, int(18 * khv)));
+        c.mono(testing?L"RU":keyboardLang(),113,0,41,float(h),11,mix(muted,fg,khv),1);
         c.line(156, 10, 156, 26, edge, 1);
         c.tx(dateStr(t, L"ddd, d MMM"), 168, 0, w - 180.f, float(h), 12.5f, muted, 0, 1);
     }

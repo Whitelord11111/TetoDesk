@@ -3,12 +3,18 @@
 101 RCDATA "Art/Nocturne.png"
 102 RCDATA "Art/Dawn.png"
 103 RCDATA "Art/Polar.png"
+104 RCDATA "Art/MachineLove.png"
+105 RCDATA "Art/TetoThinking.png"
+106 RCDATA "Art/MuseDash.png"
 201 RCDATA "Art/Live1.mp4"
 202 RCDATA "Art/Live2.mp4"
 203 RCDATA "Art/Live3.mp4"
+204 RCDATA "Art/Live4.mp4"
+205 RCDATA "Art/Live5.mp4"
+206 RCDATA "Art/Live6.mp4"
 1 VERSIONINFO
-FILEVERSION 2,3,0,0
-PRODUCTVERSION 2,3,0,0
+FILEVERSION 2,4,0,0
+PRODUCTVERSION 2,4,0,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -18,8 +24,8 @@ BEGIN
   BEGIN
    VALUE "ProductName", "Teto Desk"
    VALUE "FileDescription", "Teto Desk • personal desktop studio"
-   VALUE "FileVersion", "2.3.0"
-   VALUE "ProductVersion", "2.3.0"
+   VALUE "FileVersion", "2.4.0"
+   VALUE "ProductVersion", "2.4.0"
    VALUE "OriginalFilename", "TetoDesk.exe"
   END
  END

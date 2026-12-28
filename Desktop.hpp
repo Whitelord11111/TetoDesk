@@ -45,20 +45,37 @@ inline volatile LONG gWorkAreaExpandedFlag = 0;
 inline RECT gOrigWorkArea{};
 bool safetyHooksInstalled = false;
 
+inline RECT expandedBounds{};
+inline HMONITOR expandedPrimary=nullptr;
+inline HWND hiddenPrimaryTray=nullptr;
+
+// A stored rectangle belongs to the old primary. Never write it into a changed display topology.
+bool canRestoreWorkArea(const RECT &original,const RECT &expanded,const RECT &current) {
+    return EqualRect(&expanded,&current) && original.right>original.left && original.bottom>original.top &&
+        original.left>=current.left && original.top>=current.top &&
+        original.right<=current.right && original.bottom<=current.bottom;
+}
+
+void restoreWorkArea() {
+    if (!InterlockedExchange(&gWorkAreaExpandedFlag,0)) return;
+    MONITORINFO mi{sizeof(mi)};
+    auto primary=MonitorFromPoint(POINT{},MONITOR_DEFAULTTOPRIMARY);
+    if(primary==expandedPrimary && GetMonitorInfoW(primary,&mi) && canRestoreWorkArea(gOrigWorkArea,expandedBounds,mi.rcMonitor) &&
+       EqualRect(&expandedBounds,&mi.rcWork)) {
+        lastSelfWorkAreaAt=now();
+        if(SystemParametersInfoW(SPI_SETWORKAREA,0,&gOrigWorkArea,SPIF_SENDCHANGE))
+            area=gOrigWorkArea;
+    }
+    expandedBounds={};
+    expandedPrimary=nullptr;
+}
 void restoreTaskbarWindows() {
-    bool didTray = InterlockedExchange(&gTaskbarHiddenFlag, 0) != 0;
-    bool didArea = InterlockedExchange(&gWorkAreaExpandedFlag, 0) != 0;
-    if (didTray) {
-        if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) ShowWindow(tray, SW_SHOWNA);
-        for (HWND h = FindWindowExW(nullptr, nullptr, L"Shell_SecondaryTrayWnd", nullptr); h;
-             h = FindWindowExW(nullptr, h, L"Shell_SecondaryTrayWnd", nullptr)) {
-            ShowWindow(h, SW_SHOWNA);
-        }
-    }
-    if (didArea && gOrigWorkArea.right > gOrigWorkArea.left && gOrigWorkArea.bottom > gOrigWorkArea.top) {
-        lastSelfWorkAreaAt = now();
-        SystemParametersInfoW(SPI_SETWORKAREA, 0, &gOrigWorkArea, SPIF_SENDCHANGE);
-    }
+    bool didTray=InterlockedExchange(&gTaskbarHiddenFlag,0)!=0;
+    restoreWorkArea();
+    if(didTray && hiddenPrimaryTray && hiddenPrimaryTray==FindWindowW(L"Shell_TrayWnd",nullptr))
+        ShowWindow(hiddenPrimaryTray,SW_SHOWNA);
+    hiddenPrimaryTray=nullptr;
+    gOrigWorkArea={};
 }
 
 LONG WINAPI taskbarCrashFilter(EXCEPTION_POINTERS *) {
@@ -100,11 +117,13 @@ bool isStartMenuForeground() {
 }
 
 void syncTaskbar(bool forceRestore = false) {
-    bool wantHide = !forceRestore && !closing && !testing && p.desk && p.dock && p.hideTaskbar;
+    bool wantHide = !forceRestore && !closing && !testing && deskOn() && p.dock && displays::active.primary && replaceBar() &&
+                    IsWindow(tiles[DOCK].handle) && (IsWindowVisible(tiles[DOCK].handle) || dockAuto() || game || showWnd || locked);
     if (wantHide) {
         // Do not fight the Windows Start menu or Search flyout while open.
         if (isStartMenuForeground()) return;
         HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (!tray) return; // Explorer may not be ready during early login.
         if (gOrigWorkArea.bottom <= gOrigWorkArea.top) {
             SystemParametersInfoW(SPI_GETWORKAREA, 0, &gOrigWorkArea, 0);
             if (tray && gOrigWorkArea.bottom >= sh) {
@@ -114,29 +133,23 @@ void syncTaskbar(bool forceRestore = false) {
                 }
             }
         }
-        HMONITOR primaryMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-        if (tray && IsWindowVisible(tray)) ShowWindow(tray, SW_HIDE);
-        for (HWND h = FindWindowExW(nullptr, nullptr, L"Shell_SecondaryTrayWnd", nullptr); h;
-             h = FindWindowExW(nullptr, h, L"Shell_SecondaryTrayWnd", nullptr)) {
-            if (MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY) == primaryMon && IsWindowVisible(h))
-                ShowWindow(h, SW_HIDE);
+        if (IsWindowVisible(tray)) {
+            hiddenPrimaryTray=tray;
+            InterlockedExchange(&gTaskbarHiddenFlag,1);
+            ShowWindow(tray,SW_HIDE);
         }
-        InterlockedExchange(&gTaskbarHiddenFlag, 1);
-        // Expand work area to full height ONLY when user explicitly enables autohide.
-        // When autohide == 0, preserve Windows' native bottom 48px work-area strip so our
-        // full-width Teto Bottom Bar aligns pixel-flush against maximized windows with zero gap!
-        if (p.autohide) {
-            if (!InterlockedExchange(&gWorkAreaExpandedFlag, 1) && sw > 0 && sh > 0) {
-                RECT full{0, 0, sw, sh};
-                lastSelfWorkAreaAt = now();
-                SystemParametersInfoW(SPI_SETWORKAREA, 0, &full, SPIF_SENDCHANGE);
-                area = full;
+        // Only change the work area when this instance owns the hidden primary taskbar.
+        if(dockAuto() && hiddenPrimaryTray==tray) {
+            if(!gWorkAreaExpandedFlag && sw>0 && sh>0 && gOrigWorkArea.bottom>gOrigWorkArea.top) {
+                RECT full{0,0,sw,sh};
+                lastSelfWorkAreaAt=now();
+                if(!EqualRect(&gOrigWorkArea,&full) && SystemParametersInfoW(SPI_SETWORKAREA,0,&full,SPIF_SENDCHANGE)) {
+                    expandedBounds=area=full;
+                    expandedPrimary=displays::active.h;
+                    InterlockedExchange(&gWorkAreaExpandedFlag,1);
+                }
             }
-        } else if (InterlockedExchange(&gWorkAreaExpandedFlag, 0) && gOrigWorkArea.bottom > gOrigWorkArea.top) {
-            lastSelfWorkAreaAt = now();
-            SystemParametersInfoW(SPI_SETWORKAREA, 0, &gOrigWorkArea, SPIF_SENDCHANGE);
-            area = gOrigWorkArea;
-        }
+        } else restoreWorkArea();
     } else {
         restoreTaskbarWindows();
     }
@@ -162,7 +175,7 @@ struct ShowDeskCorner {
                 c.radialGlow(float(W - 4), float(H) * 0.5f, 12.f, op(ac, 110));
             }
         }
-        surf.present(hwnd, sw - W, sh - H, DOCK);
+        surf.present(hwnd, displays::active.rect.right - W, displays::active.rect.bottom - H, DOCK);
     }
 
     void sync(bool want) {
@@ -173,14 +186,14 @@ struct ShowDeskCorner {
         }
         if (!hwnd) {
             hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                                   L"TetoDesk.Corner.1", L"", WS_POPUP, sw - W, sh - H, W, H, nullptr, nullptr,
+                                   L"TetoDesk.Corner.1", L"", WS_POPUP, displays::active.rect.right - W, displays::active.rect.bottom - H, W, H, nullptr, nullptr,
                                    inst, nullptr);
             // Never set WDA_EXCLUDEFROMCAPTURE/WDA_MONITOR: DWM flags the desktop as protected content
             // and triggers NVFBC_ERROR_PROTECTED_CONTENT, disabling NVIDIA Instant Replay / ShadowPlay.
         }
         if (hwnd) {
             paint();
-            SetWindowPos(hwnd, HWND_TOPMOST, sw - W, sh - H, W, H, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            SetWindowPos(hwnd, HWND_TOPMOST, displays::active.rect.right - W, displays::active.rect.bottom - H, W, H, SWP_SHOWWINDOW | SWP_NOACTIVATE);
         }
     }
 
@@ -215,7 +228,7 @@ HWND ensureRaisedWorkerW(HWND prog) {
 }
 
 void enforceZOrder() {
-    if (!p.desk || !wallRenderActive() || !desktop || !IsWindow(desktop)) return;
+    if (!deskOn() || !wallRenderActive() || !desktop || !IsWindow(desktop)) return;
     auto &wt = tiles[WALL];
     if (!wt.visible || !wt.handle || !IsWindow(wt.handle)) return;
     if (!raised) {
@@ -371,7 +384,7 @@ void freeTiles() {
     wallFailed = false;
     batchingDComp = prevBatch;
     if (compositor.ready) compositor.commit();
-    if (closing || !p.desk || !p.dock || !p.hideTaskbar) syncTaskbar(true);
+    if (closing || !deskOn() || !p.dock || !replaceBar()) syncTaskbar(true);
     if (closing) {
         videoMgr.shutdown();
         compositor.shutdown();
@@ -427,17 +440,18 @@ void dimensions() {
         bridgeAttached = true;
         attachVideoBridge();
     }
-    if (!safetyHooksInstalled) {
+    if (!testing && !safetyHooksInstalled) {
         safetyHooksInstalled = true;
         atexit(restoreTaskbarWindows);
         SetUnhandledExceptionFilter(taskbarCrashFilter);
     }
-    sw = GetSystemMetrics(SM_CXSCREEN);
-    sh = GetSystemMetrics(SM_CYSCREEN);
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
-    dpi = GetDpiForSystem() / 96.f;
-    float maxUi = min((area.right - area.left - 24.f) / DW, (area.bottom - area.top - 24.f) / DH);
-    uiScale = clamp(max(dpi, sh / 1200.f), 0.5f, max(0.5f, maxUi));
+    displays::refresh();
+    const auto &screen=displays::active;
+    sw=screen.rect.right-screen.rect.left;
+    sh=screen.rect.bottom-screen.rect.top;
+    area=screen.work;
+    dpi=screen.scale;
+    if(!mainWnd) uiScale=displays::studioScale(screen);
     float baseDs = max(dpi, sh / 1080.f);
     ds = min(baseDs * p.scale * .01f, min(sw / 1110.f, sh / 650.f));
     layoutDock();
@@ -461,10 +475,17 @@ bool islandLarge() {
     return expanded || (!motion.instant && motion.islandT > 0.001f);
 }
 
+// Position keys store horizontal center and top in ten-thousandths of the work area.
+// Use nearest in BOTH directions, otherwise a repaint can subtract one pixel per drag.
+inline int layoutFraction(int pixels, int span) {
+    return clamp(MulDiv(pixels,10000,max(1,span)),0,10000);
+}
+inline int layoutPixels(int value, int span) {return MulDiv(value,span,10000);}
+
 void place(int k, Tile &a) {
     a.kind = k;
     if (k == WALL || k == FX) {
-        a.x = a.y = 0;
+        a.x = displays::active.rect.left; a.y = displays::active.rect.top;
         a.w = sw;
         a.h = sh;
         a.z = 1;
@@ -525,33 +546,133 @@ void place(int k, Tile &a) {
         y = u; // Flush to very top monitor bezel (area.top = 0), zero top gap.
         break;
     case DOCK: {
-        if (dockBarFill && !testing) {
-            x = 0;
+        if (dockBarFill && !testing && displays::active.primary) {
+            x = displays::active.rect.left;
             w = a.w = sw;
             y = sh - h;
             break;
         }
-        bool trayHidden = !testing && p.desk && p.dock && p.hideTaskbar;
+        bool trayHidden = !testing && deskOn() && p.dock && displays::active.primary && replaceBar();
         int dockBottom = trayHidden ? (sh - int(4 * ds)) : d;
         x = (r + l - w) / 2;
         y = dockBottom - h;
         break;
     }
     }
-    int maxBottom = (k == DOCK && !testing && p.desk && p.dock && p.hideTaskbar) ? sh : d;
+    int maxBottom = (k == DOCK && !testing && deskOn() && p.dock && displays::active.primary && replaceBar()) ? sh : d;
     if (p.px[k] >= 0 && k != DOCK) {
-        x = l + p.px[k] * (r - l) / 10000 - w / 2;
-        y = (k == ISLAND) ? u : (u + p.py[k] * (maxBottom - u) / 10000);
+        x = l + layoutPixels(p.px[k],r-l) - w / 2;
+        y = (k == ISLAND) ? u : (u + layoutPixels(p.py[k],maxBottom-u));
     }
     a.x = clamp(x, l, max(l, r - w));
-    a.y = (k == ISLAND) ? u : clamp(y, u, max(u, maxBottom - h));
+    a.y = (k == ISLAND) ? islandY(u) : clamp(y, u, max(u, maxBottom - h));
 }
+
+void remember(Tile &t) {
+    if (t.kind == DOCK) return;
+    p.px[t.kind] = layoutFraction(t.x+t.w/2-area.left, area.right-area.left);
+    p.py[t.kind] = (t.kind == ISLAND)
+                       ? 0
+                       : layoutFraction(t.y-area.top, area.bottom-area.top);
+}
+
+namespace widgetGrid {
+struct Box { int x,y,w,h,pad; };
+inline Box box(const Tile &t) {return {t.x,t.y,t.w,t.h,widgetInset(t.z)};}
+
+// Measure the previous contact when scaling, and the raw pointer intent when moving.
+// Never feed a snapped result back into the next mouse delta.
+struct Axis {
+    int pos, lo, hi, best, radius;
+    void offer(int delta, int target) {
+        if (target<lo || target>hi || abs(delta)>radius || abs(delta)>=best) return;
+        best=abs(delta);
+        pos=target;
+    }
+    void align(int a,int b,int c,int d,int size,int pad,int gap) {
+        offer(a-d,d-pad);                  // touching after
+        offer(b-c,c-size+pad);             // touching before
+        offer(a-d-gap,d+gap-pad);          // one grid step between panels
+        offer(b-c+gap,c-gap-size+pad);
+        lineUp(a,b,c,d,size,pad);
+    }
+    void lineUp(int a,int b,int c,int d,int size,int pad) {
+        offer(a-c,c-pad);                  // common left/top
+        offer(b-d,d-size+pad);             // common right/bottom
+        int center=c+(d-c)/2;
+        offer(a+(b-a)/2-center,center-size/2);
+    }
+};
+inline POINT solve(Box next,Box ref,const Box *peers,int count,RECT bounds,float scale,bool resize,bool tidy=false) {
+    const int gap=max(1,int(lroundf(12.f*scale)));
+    const int radius=resize ? 1 : max(2,int(lroundf(8.f*scale)));
+    const int l=bounds.left,u=bounds.top,r=max(l,int(bounds.right)-next.w),d=max(u,int(bounds.bottom)-next.h);
+    Axis x{gridPosition(next.x,l,r,scale,!resize && !tidy),l,r,radius+1,radius};
+    Axis y{gridPosition(next.y,u,d,scale,!resize && !tidy),u,d,radius+1,radius};
+    int left=ref.x+ref.pad,right=ref.x+ref.w-ref.pad,top=ref.y+ref.pad,bottom=ref.y+ref.h-ref.pad;
+    for(int i=0;i<count;++i) {
+        const Box &o=peers[i];
+        const int a=o.x+o.pad,b=o.x+o.w-o.pad,c=o.y+o.pad,f=o.y+o.h-o.pad;
+        // Nearby rows/columns only. A distant panel must not attract a free edge.
+        if (max(top-f,c-bottom)<=gap+radius) x.align(left,right,a,b,next.w,next.pad,gap);
+        if (max(left-b,a-right)<=gap+radius) y.align(top,bottom,c,f,next.h,next.pad,gap);
+    }
+    if (!resize && !tidy) {
+        x.offer(next.x-l,l); x.offer(next.x-r,r);
+        y.offer(next.y-u,u); y.offer(next.y-d,d);
+    }
+    // A row or column can span the whole monitor. Prefer an actual nearby joint
+    // and only use distant guides on axes without a nearby match.
+    bool freeX=x.best>radius,freeY=y.best>radius;
+    for(int i=0;i<count && (freeX || freeY);++i) {
+        const Box &o=peers[i];
+        if(freeX) x.lineUp(left,right,o.x+o.pad,o.x+o.w-o.pad,next.w,next.pad);
+        if(freeY) y.lineUp(top,bottom,o.y+o.pad,o.y+o.h-o.pad,next.h,next.pad);
+    }
+    return {x.pos,y.pos};
+}
+
+inline void apply(Tile &t,const Box *previous=nullptr) {
+    Box peers[COUNT];
+    int n=0;
+    for(int i=0;i<COUNT;++i) {
+        const Tile &o=tiles[i];
+        if (i!=t.kind && o.visible && o.w>0 && o.h>0) peers[n++]=box(o);
+    }
+    Box next=box(t);
+    POINT result=solve(next,previous?*previous:next,peers,n,area,ds,previous!=nullptr);
+    t.x=result.x; t.y=result.y;
+}
+// Explicit one-shot tidy. Larger cards are anchors. Preserve distant positions,
+// individual sizes and disabled widgets. No changes until requested in Studio.
+inline int tidyVisible() {
+    int order[COUNT]{},n=0,movedCount=0;
+    for(int i=0;i<COUNT;i++)
+        if(tiles[i].visible && tiles[i].w>0 && tiles[i].h>0) order[n++]=i;
+    std::stable_sort(order,order+n,[](int a,int b){
+        return tiles[a].w*tiles[a].h>tiles[b].w*tiles[b].h;
+    });
+    Box peers[COUNT]{};
+    for(int i=0;i<n;++i){
+        Tile &tile=tiles[order[i]];
+        Box ref=box(tile);
+        auto q=solve(ref,ref,peers,i,area,ds,false,true);
+        if(q.x!=ref.x || q.y!=ref.y){
+            tile.x=q.x;tile.y=q.y;
+            remember(tile);
+            ++movedCount;
+        }
+        peers[i]=box(tile);
+    }
+    return movedCount;
+}
+} // namespace widgetGrid
 
 bool layer(int k) {
     Tile &t = tiles[k];
     t.kind = k;
     bool back = (k == WALL || k == FX);
-    bool top = (k == ISLAND && p.top) || (k == DOCK && p.dockTop);
+    bool top = (k == ISLAND && p.top) || (k == DOCK && dockAbove());
     HWND parent = (back || (!top && raised)) ? desktop : nullptr;
     if (back && !desktop) return false;
 
@@ -608,7 +729,7 @@ void pushLayer(Tile &t) {
 
     if (tileUseDComp[k] && k >= 0 && k < WALL) {
         HWND targetZ = parent ? HWND_TOP
-                              : ((k == ISLAND && p.top) || (k == DOCK && p.dockTop)
+                              : ((k == ISLAND && p.top) || (k == DOCK && dockAbove())
                                      ? HWND_TOPMOST
                                      : HWND_BOTTOM);
         bool geomChanged = !t.visible || !IsWindowVisible(t.handle) ||
@@ -634,7 +755,7 @@ void pushLayer(Tile &t) {
         if (!t.visible || !IsWindowVisible(t.handle)) {
             HWND targetZ = k >= WALL ? (raised ? defView : HWND_TOP)
                            : parent  ? HWND_TOP
-                           : ((k == ISLAND && p.top) || (k == DOCK && p.dockTop))
+                           : ((k == ISLAND && p.top) || (k == DOCK && dockAbove()))
                                ? HWND_TOPMOST
                                : HWND_BOTTOM;
             SetWindowPos(t.handle, targetZ, pos.x, pos.y, t.w, t.h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
@@ -671,6 +792,28 @@ void paintContents(C &c, int k, bool demo = false) {
         topBar(c, k);
 }
 
+// Cache only settled, non-interactive art. Rebuild on DPI, lighting, accent or glass changes.
+void paintGlobeLayer(Surface &dst, float z, Buttons &buttons){
+    struct Cache {
+        vector<BYTE> pixels;
+        float light=-1, scale=0;
+        int opacity=-1,w=0,h=0;
+        U accent=0;
+    };
+    static Cache cache;
+    float lt=motion.instant ? (lit?1.f:0.f) : motion.globeLitT;
+    size_t count=size_t(dst.w)*dst.h*4;
+    if(cache.scale!=z || cache.light!=lt || cache.w!=dst.w || cache.h!=dst.h ||
+       cache.opacity!=p.opacity || cache.accent!=ac || cache.pixels.size()!=count){
+        { C c(dst.bitmap.get(),z,nullptr,0,GLOBE); widget(c,GLOBE,false,true); }
+        cache.pixels.assign(dst.data,dst.data+count);
+        cache.scale=z;cache.light=lt;cache.w=dst.w;cache.h=dst.h;cache.opacity=p.opacity;cache.accent=ac;
+    }else memcpy(dst.data,cache.pixels.data(),count);
+    C c(dst.bitmap.get(),z,&buttons,1,GLOBE);
+    c.hit(A_GLOBE,0,0,widths[GLOBE],heights[GLOBE]);
+    globeSnow(c,false);
+}
+
 void repaint(int k) {
     if (k < 0 || k >= WALL) return;
     Tile &t = tiles[k];
@@ -678,7 +821,8 @@ void repaint(int k) {
     if (dragging != t.handle) place(k, t);
     t.s.reset(t.w, t.h);
     if (!t.s.bitmap) return;
-    {
+    if(k==GLOBE)paintGlobeLayer(t.s,t.z,t.b);
+    else {
         C c(t.s.bitmap.get(), t.z, &t.b, 0, k);
         paintContents(c, k);
     }
@@ -691,7 +835,7 @@ bool inTile(Tile &t, POINT v, int grow = 0) {
 }
 
 bool isEnabled(int k) {
-    if (!p.desk) return false;
+    if (!deskOn()) return false;
     if (zenMode) {
         if (k == ISLAND) return p.island != 0;
         if (k == DOCK) return p.dock != 0;
@@ -750,14 +894,14 @@ void setWall(bool backing = false) {
         return;
     }
     auto &t = tiles[WALL];
-    wstring curVidPath = videoMgr.resolveSlotPath(p.bg);
+    wstring curVidPath = videoMgr.resolveSlotPath(wallLib::desktopSlot());
     bool sameTheme = t.visible && IsWindow(t.handle) && paintedBg == p.bg &&
-                     (p.bg != 3 || paintedPath == p.custom) && paintedVideoPath == curVidPath &&
-                     t.w == sw && t.h == sh;
+                     (p.bg != CUSTOM_BG || paintedPath == wallLib::pathFor(wallLib::desktopSlot())) && paintedVideoPath == curVidPath &&
+                     t.w == sw && t.h == sh && t.x==displays::active.rect.left && t.y==displays::active.rect.top;
     if (sameTheme && (!backing || t.s.dc || wallUseDComp)) return;
 
     bool wantCrossfade = t.visible && IsWindow(t.handle) && wallUseDComp && paintedBg != -1 &&
-                         (paintedBg != p.bg || (p.bg == 3 && paintedPath != p.custom) ||
+                         (paintedBg != p.bg || (p.bg == CUSTOM_BG && paintedPath != wallLib::pathFor(wallLib::desktopSlot())) ||
                           paintedVideoPath != curVidPath);
 
     dropLayer(tiles[FX]);
@@ -798,9 +942,9 @@ void setWall(bool backing = false) {
         bool hasVid = !curVidPath.empty();
         if (hasVid) {
             // Upload cached poster frame immediately so theme switches never flash black while frame 0 decodes.
-            Bitmap *poster = videoMgr.posterFrame(p.bg);
-            if (!poster && p.bg < 3) {
-                auto fallback = artwork(p.bg, max(sw, sh));
+            Bitmap *poster = videoMgr.posterFrame(wallLib::desktopSlot());
+            if (!poster && p.bg < BUILTIN_BG) {
+                auto fallback = artwork(wallLib::desktopSlot(), max(sw, sh));
                 if (fallback) uploadStaticWallToDComp(t, fallback.get());
             } else if (poster) {
                 uploadStaticWallToDComp(t, poster);
@@ -811,9 +955,9 @@ void setWall(bool backing = false) {
             videoMgr.desk.open(curVidPath, true, pauseNow);
         } else {
             videoMgr.desk.close();
-            auto b = artwork(p.bg, max(sw, sh));
+            auto b = artwork(wallLib::desktopSlot(), max(sw, sh));
             if (!b) {
-                notify(L"Не удалось прочитать обои — показываю первую тему");
+                notify(tr(L"Не удалось прочитать обои — показываю первую тему", L"Wallpaper unavailable. Showing the first scene."));
                 p.bg = 0;
                 curVidPath = videoMgr.resolveSlotPath(0);
                 b = artwork(0, max(sw, sh));
@@ -832,9 +976,9 @@ void setWall(bool backing = false) {
         lastWallVideoSeq = 0;
         bool hasVid = !curVidPath.empty();
         if (hasVid) {
-            Bitmap *poster = videoMgr.posterFrame(p.bg);
+            Bitmap *poster = videoMgr.posterFrame(wallLib::desktopSlot());
             Pic fallback;
-            if (!poster && p.bg < 3) fallback = artwork(p.bg, max(sw, sh));
+            if (!poster && p.bg < BUILTIN_BG) fallback = artwork(wallLib::desktopSlot(), max(sw, sh));
             Bitmap *initBmp = poster ? poster : fallback.get();
             t.s.reset(sw, sh);
             if (t.s.bitmap) {
@@ -847,9 +991,9 @@ void setWall(bool backing = false) {
             videoMgr.desk.open(curVidPath, false, pauseNow);
         } else {
             videoMgr.desk.close();
-            auto b = artwork(p.bg, max(sw, sh));
+            auto b = artwork(wallLib::desktopSlot(), max(sw, sh));
             if (!b) {
-                notify(L"Не удалось прочитать обои — показываю первую тему");
+                notify(tr(L"Не удалось прочитать обои — показываю первую тему", L"Wallpaper unavailable. Showing the first scene."));
                 p.bg = 0;
                 curVidPath = videoMgr.resolveSlotPath(0);
                 b = artwork(0, max(sw, sh));
@@ -869,13 +1013,13 @@ void setWall(bool backing = false) {
     }
 
     paintedBg = p.bg;
-    paintedPath = p.custom;
+    paintedPath = wallLib::pathFor(wallLib::desktopSlot());
     paintedVideoPath = curVidPath;
     particlesShown = false;
 }
 
 void drawEffect() {
-    if (!wallRenderActive() || !p.effect || !tiles[WALL].visible) {
+    if (!wallRenderActive() || !particlesEnabled() || !tiles[WALL].visible) {
         if (wallUseDComp) {
             wallComp.clearFx();
             fxBuf.reset();
@@ -888,11 +1032,13 @@ void drawEffect() {
 
     if (wallUseDComp) {
         // Render ambient FX onto premultiplied overlay visual directly on top of live video or static art!
-        float cap = min(1.f, 1920.f / float(max(sw, sh)));
+        float cap = min(1.f, (sparse()?1600.f:1920.f) / float(max(sw, sh)));
         int fw = max(1, int(lroundf(sw * cap))), fh = max(1, int(lroundf(sh * cap)));
         fxBuf.reset(fw, fh);
         if (!fxBuf.bitmap || !fxBuf.data) return;
-        {
+        if(sparse()) particleOverlay(fxBuf,p.effect,phase());
+        else {
+            fxBuf.sparseValid=false;
             C c(fxBuf.bitmap.get(), 1, nullptr, 0, FX);
             ambient(c, p.effect, 0, 0, fw, fh, phase(), !p.audio);
         }
@@ -903,7 +1049,7 @@ void drawEffect() {
     }
 
     // Legacy non-DComp fallback (use separate FX layer when live video is active so video frames never clobber particles)
-    if (sparse() && !videoMgr.hasVideo(p.bg)) {
+    if (sparse() && !videoMgr.hasVideo(wallLib::desktopSlot())) {
         auto &w = tiles[WALL];
         if (!w.s.dc) setWall(true);
         if (!w.s.dc) return;
@@ -923,7 +1069,9 @@ void drawEffect() {
     if (!layer(FX)) return;
     t.s.reset(sw, sh);
     if (!t.s.bitmap) return;
-    {
+    if(sparse()) particleOverlay(t.s,p.effect,phase());
+    else {
+        t.s.sparseValid=false;
         C c(t.s.bitmap.get(), 1, nullptr, 0, FX);
         ambient(c, p.effect, 0, 0, sw, sh, phase(), !p.audio);
     }
@@ -966,7 +1114,7 @@ void checkForeground() {
         bool anyFullscreen = false;
         bool anyCovered = false;
         bool anyDockOverlap = false;
-    } scan{myPid, root, desktop, shell, active, sh - int(72 * ds)};
+    } scan{myPid, root, desktop, shell, active, displays::active.rect.bottom - int(72 * ds)};
 
     EnumWindows(
         [](HWND h, LPARAM lp) -> BOOL {
@@ -993,26 +1141,30 @@ void checkForeground() {
                 GetWindowRect(h, &wr);
             if (wr.right - wr.left < 120 || wr.bottom - wr.top < 80) return TRUE;
             LONG_PTR st = GetWindowLongPtrW(h, GWL_STYLE);
-            bool full = wr.left <= 0 && wr.top <= 0 && wr.right >= sw && wr.bottom >= sh;
+            const RECT &screen=displays::active.rect;
+            RECT intersection{};
+            if(!IntersectRect(&intersection,&wr,&screen)) return TRUE;
+            bool full = wr.left <= screen.left && wr.top <= screen.top && wr.right >= screen.right && wr.bottom >= screen.bottom;
             if (full && !(st & (WS_CAPTION | WS_THICKFRAME))) {
                 s.anyFullscreen = true;
             } else if (full && h == s.active && !IsZoomed(h)) {
                 // Some F11 players keep frame style bits even with a monitor-sized client.
                 RECT client{};
                 POINT origin{};
-                if (GetClientRect(h, &client) && ClientToScreen(h, &origin) && origin.x <= 0 && origin.y <= 0 &&
-                    origin.x + client.right >= sw && origin.y + client.bottom >= sh)
+                if (GetClientRect(h, &client) && ClientToScreen(h, &origin) && origin.x <= screen.left && origin.y <= screen.top &&
+                    origin.x + client.right >= screen.right && origin.y + client.bottom >= screen.bottom)
                     s.anyFullscreen = true;
             }
             bool cov = wr.left <= area.left + 3 && wr.top <= area.top + 3 && wr.right >= area.right - 3 &&
                        wr.bottom >= area.bottom - 3;
             if (cov) s.anyCovered = true;
-            if (cov || IsZoomed(h) || (wr.bottom >= s.dockZoneTop && wr.right > sw / 4 && wr.left < sw * 3 / 4))
+            if (cov || IsZoomed(h) || (wr.bottom >= s.dockZoneTop && wr.right > screen.left+sw / 4 && wr.left < screen.left+sw * 3 / 4))
                 s.anyDockOverlap = true;
             return TRUE;
         },
         (LPARAM)&scan);
 
+    if(displays::screens.size()>1 && MonitorFromWindow(active,MONITOR_DEFAULTTONULL)!=displays::active.h) state=QUNS_ACCEPTS_NOTIFICATIONS;
     game = !testing && fullscreenForPanels(state, onDesktop, scan.anyFullscreen);
     deskCovered = locked || scan.anyCovered || game;
     dockOverlapped = scan.anyDockOverlap || game;
@@ -1028,7 +1180,7 @@ void checkForeground() {
     if (isTrayPopup) {
         // Keep current app label when interacting with the Windows tray or Teto tray flyout.
     } else if (active && pid != myPid && !onDesktop) {
-        if (p.desk && (p.bar || p.dock)) {
+        if (deskOn() && (p.bar || p.dock)) {
             HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
             if (process) {
                 wchar_t file[1024]{};
@@ -1038,7 +1190,7 @@ void checkForeground() {
             }
         }
     } else {
-        foreName = active == mainWnd ? L"Teto Desk" : L"Рабочий стол";
+        foreName = active == mainWnd ? L"Teto Desk" : tr(L"Рабочий стол", L"Desktop");
     }
 }
 
@@ -1051,7 +1203,7 @@ void updateDesk(bool hard) {
         freeTiles();
         wallDCompBroken = false;
     }
-    if (!p.desk) {
+    if (!deskOn()) {
         freeTiles();
         syncTaskbar(true);
         videoMgr.desk.close();
@@ -1064,10 +1216,10 @@ void updateDesk(bool hard) {
     if (!desktop || !IsWindow(desktop) || !IsWindow(defView)) {
         if (!findDesktop() && !wallFailed) {
             wallFailed = true;
-            notify(L"Слой обоев недоступен — виджеты работают отдельно");
+            notify(tr(L"Слой обоев недоступен — виджеты работают отдельно", L"Wallpaper layer unavailable. Widgets are still active."));
         }
     }
-    if (!wallUseDComp && !sparse() && particlesShown) {
+    if (!wallUseDComp && (!sparse() || !particlesEnabled()) && particlesShown) {
         paintedBg = -1;
         particlesShown = false;
     }
@@ -1082,15 +1234,16 @@ void updateDesk(bool hard) {
             continue;
         }
         if (!layer(k)) continue;
-        if ((k == DOCK && p.dockTop && (game || showWnd || locked)) ||
-            (k == DOCK && p.autohide && hiddenDock && motion.dockHideT >= 0.995f) ||
+        if ((k == DOCK && dockAbove() && (game || showWnd || locked)) ||
+            (k == DOCK && dockAuto() && hiddenDock && motion.dockHideT >= 0.995f) ||
             (k == ISLAND && p.top && (game || showWnd || locked)))
             hideTile(t);
         else
             repaint(k);
     }
     enforceZOrder();
-    if (!p.effect || !wallRenderActive()) {
+    if (!particlesEnabled() || !wallRenderActive()) {
+        particlesShown=false;
         if (wallUseDComp) {
             wallComp.clearFx();
             fxBuf.reset();
@@ -1117,7 +1270,7 @@ void revealIsland() {
 }
 
 void islandSize(bool open) {
-    if (!p.island || !p.desk) return;
+    if (!p.island || !deskOn()) return;
     expanded = open;
     entered = leaving = 0;
     if (!open) pinnedIsland = false;
@@ -1158,7 +1311,7 @@ Ticks peekLeaveAt = 0;
 
 void updateWinPeekHover(Ticks n, POINT pt, Tile &d) {
     if (testing || closing || modal || dragging || motion.dockReordering || systray::isAnyOpen() ||
-        !p.desk || !p.dock || !d.visible || game || showWnd || locked) {
+        !deskOn() || !p.dock || !d.visible || game || showWnd || locked) {
         peekHoverAt = 0;
         peekHoverKey.clear();
         peekLeaveAt = 0;
@@ -1166,6 +1319,8 @@ void updateWinPeekHover(Ticks n, POINT pt, Tile &d) {
         return;
     }
 
+    // A snapshot may arrive between press and release. Keep the captured row stable.
+    if (winPeek.visible && winPeek.btns.down>=0 && GetCapture()==winPeek.hwnd) return;
     int hotId = d.b.hot;
     const DockApp *hotApp = (hotId >= 0 && inTile(d, pt, 2)) ? dockApp(hotId) : nullptr;
     if (hotApp && !hotApp->windows.empty()) {
@@ -1224,6 +1379,7 @@ void updateWinPeekHover(Ticks n, POINT pt, Tile &d) {
                     winPeek.syncIfOpen(a);
                     return;
                 }
+        winPeek.hide(); // final unpinned window vanished from both groups
         return;
     }
     if (!peekLeaveAt) peekLeaveAt = n;
@@ -1234,6 +1390,7 @@ void updateWinPeekHover(Ticks n, POINT pt, Tile &d) {
 }
 
 void tick() {
+    if(recovery::armed && now()-epoch>20000)recovery::healthy();
     if (dockUpdatePending) receiveDock();
     Ticks n = now();
     bool studioOn = IsWindowVisible(mainWnd) && !IsIconic(mainWnd);
@@ -1243,25 +1400,17 @@ void tick() {
 
     if (n >= nextCheck) {
         nextCheck = n + 560;
-        if (p.desk && desktop && (!IsWindow(desktop) || !IsWindow(defView))) updateDesk(true);
-        if (p.desk && !desktop && findDesktop()) updateDesk(false);
-        if (p.desk && wallRenderActive() && desktop && defView) {
-            if (raised) {
-                bool iconsNow = desktopIconsVisible();
-                if (iconsNow != lastIconsVisible || (iconsNow && (!workerW || !IsWindow(workerW))))
-                    enforceZOrder();
-                else
-                    enforceZOrder();
-            } else {
-                enforceZOrder();
-            }
+        if (deskOn() && desktop && (!IsWindow(desktop) || !IsWindow(defView))) updateDesk(true);
+        if (deskOn() && !desktop && findDesktop()) updateDesk(false);
+        if (deskOn() && wallRenderActive() && desktop && defView) {
+            enforceZOrder();
         }
         syncTaskbar(false);
         checkForeground();
         if (updater::engine.visible && (game || showWnd || locked)) updater::engine.hidePopup();
-        deskCorner.sync(p.desk && p.dock && !dockBarFill && !game && !showWnd && !locked);
+        deskCorner.sync(deskOn() && p.dock && displays::active.primary && replaceBar() && !dockBarFill && !game && !showWnd && !locked);
         for (int k : {ISLAND, DOCK}) {
-            if (!isEnabled(k) || !(k == ISLAND ? p.top : p.dockTop)) continue;
+            if (!isEnabled(k) || !(k == ISLAND ? p.top : dockAbove())) continue;
             auto &t = tiles[k];
             if (game || showWnd || locked) {
                 if (t.visible) hideTile(t);
@@ -1272,46 +1421,46 @@ void tick() {
             if (!t.visible && k == ISLAND) repaint(ISLAND);
             // Dock reveal stays in the normal auto-hide / batched paint path below.
         }
-        bool media = (p.desk && (!p.eco || !deskCovered || p.top) && (p.island || (p.widgets & 6))) ||
-                     (studioOn && page == 4) || showType == 1;
-        mediaDemand(media && !locked);
+        bool media = (deskOn() && (!p.eco || !deskCovered || p.top) && (p.island || (p.widgets & 6))) ||
+                     (studioOn && (page == 0 || page == 4)) || showType == 1;
+        if(mediaKick)mediaDemand(!recovery::safe && media && !locked);
     }
 
     if (focusEnd && n >= focusEnd) {
         focusEnd = 0;
         remaining = 0;
         focusAutoPaused = false;
-        if (p.osd) island2::state.showFocus(L"Сеанс фокуса завершён!");
+        if (p.osd) island2::state.showFocus(tr(L"Сеанс фокуса завершён!", L"Focus complete!"));
         NOTIFYICONDATAW ni{sizeof(ni)};
         ni.hWnd = mainWnd;
         ni.uID = 1;
         ni.uFlags = NIF_INFO;
         wcscpy(ni.szInfoTitle, L"Teto Desk");
-        wcscpy(ni.szInfo, L"Сеанс фокуса завершён. Пора отдохнуть");
+        wcscpy(ni.szInfo, tr(L"Сеанс фокуса завершён. Пора отдохнуть", L"Time for a break"));
         Shell_NotifyIconW(NIM_MODIFY, &ni);
     }
 
-    bool active = (p.desk && !locked && !showWnd && !(p.eco && deskCovered));
+    bool active = (deskOn() && !locked && !showWnd && !(p.eco && deskCovered));
     bool animate = active && !paused;
-    bool live = studioOn && (page == 1 || page == 4) && !showWnd && !(p.eco && deskCovered);
+    bool live = !recovery::safe && studioOn && ((page == 1 && particlesEnabled()) || page == 4) && !showWnd && !(p.eco && deskCovered);
     bool full = showType == 1;
     bool listen = p.audio && !paused && !locked &&
-                  (full || (live && (page == 4 || p.effect == 5)) ||
-                   (active && (p.island || p.dock || (p.widgets & 6) || (wallRenderActive() && p.effect == 5))) ||
+                  (full || (live && (page == 4 || (particlesEnabled() && p.effect == 5))) ||
+                   (active && (p.island || p.dock || (p.widgets & 6) || (wallRenderActive() && particlesEnabled() && p.effect == 5))) ||
                    (expanded && p.top && !game));
 
     // Synchronize Media Foundation / WIC GIF live video players for desktop (Win10 + Win11) and Studio/Stage previews
-    bool deskVideoWant = wallRenderActive() && tiles[WALL].visible && videoMgr.hasVideo(p.bg);
+    bool deskVideoWant = wallRenderActive() && tiles[WALL].visible && videoMgr.hasVideo(wallLib::desktopSlot());
     bool stageNeedsVideo = showWnd && showType == 1 && stageWall && videoMgr.hasVideo(choice);
-    bool studioNeedsVideo = studioOn && (page == 0 || page == 1) && !(p.eco && deskCovered) && videoMgr.hasVideo(choice);
-    bool previewVideoWant = stageNeedsVideo || studioNeedsVideo;
+    bool studioNeedsVideo = !recovery::safe && studioOn && (page == 0 || page == 1) && !(p.eco && deskCovered) && videoMgr.hasVideo(choice);
+    bool previewVideoWant = stageNeedsVideo || (studioNeedsVideo && !showWnd);
     bool deskVideoPaused = paused || locked || !active;
     bool previewVideoPaused = paused || locked;
-    videoMgr.sync(deskVideoWant, p.bg, deskVideoPaused, previewVideoWant, choice, previewVideoPaused, wallUseDComp);
+    videoMgr.sync(deskVideoWant, wallLib::desktopSlot(), deskVideoPaused, previewVideoWant, choice, previewVideoPaused, wallUseDComp);
 
     // Present new decoded live video/GIF frame to desktop wallpaper (zero-copy GPU DComp OR Win10 CPU ULW fallback)
     bool wallUpdated = false;
-    if (deskVideoWant && !locked && !showWnd && (!p.eco || !deskCovered || lastWallVideoSeq == 0)) {
+    if (deskVideoWant && videoMgr.desk.isOpen() && !locked && !showWnd && (!p.eco || !deskCovered || lastWallVideoSeq == 0)) {
         if (wallUseDComp) {
             if (videoMgr.desk.presentTo(wallComp, tiles[WALL].handle, sw, sh, lastWallVideoSeq)) {
                 wallUpdated = true;
@@ -1342,7 +1491,7 @@ void tick() {
         uint64_t seq = (videoMgr.desk.isOpen() && videoMgr.desk.path == vp)
                            ? videoMgr.desk.frameSeq.load()
                            : videoMgr.uiPreview.frameSeq.load();
-        if (seq != lastPreviewVideoSeq) {
+        if (seq != lastPreviewVideoSeq && (stageNeedsVideo || n >= imageTime)) {
             lastPreviewVideoSeq = seq;
             previewFrameReady = true;
         }
@@ -1356,11 +1505,18 @@ void tick() {
     }
 
     if (n >= slowTime) {
+        if(!testing && !modal && !dragging && agenda::newDay(p,agenda::dateKey(today()))) {
+            if(agenda::followToday)agenda::loadMonth(today());
+            settings(true);
+            if(tiles[CALENDAR].visible)repaint(CALENDAR);
+            if(tiles[NOTES].visible)repaint(NOTES);
+            if(tiles[ISLAND].visible)repaint(ISLAND);
+        }
         slowTime = n + 1000;
         if (studioOn || (active && ((p.widgets & (1 << SYSTEMINFO)) || p.bar || p.dock)) || dockBarFill)
             load.read();
         if (dockBarFill && tiles[DOCK].visible) motion.dockNeedsPaint = true;
-        if (active || expanded || live || (p.desk && p.island && p.top && !game && !locked)) sound.levels();
+        if (active || expanded || live || (deskOn() && p.island && p.top && !game && !locked)) sound.levels();
         if (studioOn && !(p.eco && deskCovered)) InvalidateRect(mainWnd, nullptr, FALSE);
         if (isEnabled(WEATHER)) askWeather();
         if (p.focusAutoPause && p.focusIdleMin > 0 && focusEnd && !locked && !testing) {
@@ -1371,14 +1527,14 @@ void tick() {
                     remaining = focusLeft();
                     focusEnd = 0;
                     focusAutoPaused = true;
-                    if (p.osd) island2::state.showFocus(L"Фокус на паузе (простой)");
+                    if (p.osd) island2::state.showFocus(tr(L"Фокус на паузе (простой)", L"Focus paused (idle)"));
                     if (isEnabled(FOCUS)) repaint(FOCUS);
                     if (isEnabled(ISLAND)) repaint(ISLAND);
                 }
             }
         }
     }
-    if ((live && due && !paused) || (studioNeedsVideo && previewFrameReady))
+    if ((live && due && !paused && (page == 4 || particlesEnabled())) || (studioNeedsVideo && previewFrameReady))
         InvalidateRect(mainWnd, nullptr, FALSE);
 
     if (showWnd) {
@@ -1391,7 +1547,7 @@ void tick() {
     }
 
     // Fast 180ms volume poll when Island OSD is enabled so hardware volume keys pop instantly
-    if (n >= volPollTime && p.desk && p.island && p.osd && !game && !locked && !showWnd) {
+    if (n >= volPollTime && deskOn() && p.island && p.osd && !game && !locked && !showWnd) {
         volPollTime = n + 180;
         sound.levels();
     }
@@ -1401,9 +1557,9 @@ void tick() {
     bool dockAnimating = false;
     bool islandMorphing = false;
     bool hasLiveLyric = islandHasLiveLyric();
-    bool island2Live = p.desk && p.island && island2::state.step(n, game || showWnd || locked, hasLiveLyric);
+    bool island2Live = deskOn() && p.island && island2::state.step(n, game || showWnd || locked, hasLiveLyric);
 
-    if (p.desk) {
+    if (deskOn()) {
         Tile &is = tiles[ISLAND], &d = tiles[DOCK];
         if (is.visible && !modal && !dragging) {
             bool over = false;
@@ -1454,14 +1610,14 @@ void tick() {
         //   filling the exact bottom 48px strip flush against maximized apps (always visible, zero gap!).
         // - autohide == 0 + empty desktop -> airy floating Familiar 2.0 Dock pill over live wallpaper.
         // - autohide == 1 -> smooth edge-triggered reveal.
-        bool wantBarFill = !testing && p.desk && p.dock && p.dockTop && !p.autohide && p.hideTaskbar &&
+        bool wantBarFill = !testing && deskOn() && p.dock && dockAbove() && !dockAuto() && displays::active.primary && replaceBar() &&
                            dockOverlapped && !game && !showWnd && !locked;
         if (!motion.dockReordering && wantBarFill != dockBarFill) {
             dockBarFill = wantBarFill;
             layoutDock();
             motion.dockNeedsPaint = true;
         }
-        if (p.dock && p.dockTop && !testing && (game || showWnd || locked)) {
+        if (p.dock && dockAbove() && !testing && (game || showWnd || locked)) {
             if (systray::ctxMenu.visible) systray::ctxMenu.hide();
             if (systray::flyout.visible) systray::flyout.hide();
             if (systray::engine.isOverflowOpen()) systray::engine.closeOverflow();
@@ -1472,9 +1628,9 @@ void tick() {
             motion.dockHideT = 1.f;
             motion.dockNeedsPaint = false;
             if (d.visible) hideTile(d);
-        } else if (p.dock && p.autohide && !dragging && !testing) {
-            int dockEdge = (!testing && p.hideTaskbar) ? sh : int(area.bottom);
-            bool atEdge = pt.y >= dockEdge - 4 && pt.x >= d.x - 24 && pt.x < d.x + d.w + 24;
+        } else if (p.dock && dockAuto() && !dragging && !testing) {
+            int dockEdge = (!testing && displays::active.primary && replaceBar()) ? sh : int(area.bottom);
+            bool atEdge = pt.y < displays::active.rect.bottom && pt.y >= dockEdge - 4 && pt.x >= d.x - 24 && pt.x < d.x + d.w + 24;
             if (atEdge) {
                 if (!dockEdgeSince) dockEdgeSince = n;
             } else {
@@ -1512,7 +1668,7 @@ void tick() {
             motion.dockNeedsPaint = false;
             repaint(DOCK);
             if (revealDock) {
-                if (p.dockTop && d.handle)
+                if (dockAbove() && d.handle)
                     SetWindowPos(d.handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
                 else
                     enforceZOrder();
@@ -1536,12 +1692,17 @@ void tick() {
                 rate = (p.analog && animate) ? frame : 980;
             } else if (k == FOCUS || k == WORLD || k == SYSTEMINFO || k == BARR || k == BARL) {
                 rate = 980;
-            } else if (k == MUSIC || k == ISLAND || k == FACE || k == GLOBE) {
-                bool frequent =
-                    !paused && (k == GLOBE || k == FACE || sound.energy > .003f ||
-                                ((k == MUSIC || k == ISLAND) && song.playing) ||
-                                (k == ISLAND && (islandLarge() || motion.waveAmp > .002f)));
-                rate = frequent ? frame : 750;
+            } else if (k == GLOBE) {
+                rate=48; // ~20 Hz idle snow. Tap and lighting still use the dirty path above.
+            } else if (k == FACE) {
+                bool animated=!paused && (song.playing || sound.energy>.003f || !p.tape ||
+                                           p.signal==1 || p.signal==2 || p.signal==4);
+                rate=animated?max(frame,32):750;
+                if(!animated && p.signal==0 && !paused && faceBlink!=blinkNow())rate=0;
+            } else if (k == MUSIC || k == ISLAND) {
+                bool frequent=!paused && (song.playing || motion.waveAmp>.002f ||
+                          (k==ISLAND && (islandLarge() || sound.energy>.003f)));
+                rate=frequent?(k==MUSIC?max(frame,32):frame):750;
             } else {
                 rate = k == WEATHER ? 2200 : 30000;
             }
@@ -1549,12 +1710,13 @@ void tick() {
         }
 
         // Pace CPU ambient FX at ~24fps during active Dock/Island motion so pointer animations stay locked 60fps.
-        int fxInterval = (dockAnimating || islandMorphing) ? max(frame, 42) : frame;
-        if (animate && wallRenderActive() && p.effect && n >= fxTime) {
+        int fxInterval = (dockAnimating || islandMorphing) ? max(frame, 42) :
+                         sparse() ? max(frame, 33) : frame;
+        if (animate && wallRenderActive() && particlesEnabled() && n >= fxTime) {
             fxTime = n + fxInterval;
             drawEffect();
         }
-        if ((!animate || !p.effect || !wallRenderActive()) && !wallUseDComp && tiles[FX].s.dc) tiles[FX].s.reset();
+        if ((!animate || !particlesEnabled() || !wallRenderActive()) && !wallUseDComp && tiles[FX].s.dc) tiles[FX].s.reset();
         if ((!animate || !sparse()) && !wallUseDComp && !deskVideoWant && tiles[WALL].s.dc) tiles[WALL].s.reset();
     }
 
@@ -1567,9 +1729,9 @@ void tick() {
     }
 
     // Adaptive 60fps timer rate: silky 16ms during any motion/video/3D/sine-wave/clock sweep, idle when settled.
-    bool islandLive = p.desk && p.island && p.top && !game && !locked && !paused &&
+    bool islandLive = deskOn() && p.island && p.top && !game && !locked && !paused &&
                       (song.playing || sound.energy > 0.003f || islandLarge() || motion.waveAmp > 0.002f || island2Live);
-    bool desktopKinetic = animate && ((p.widgets & ((1 << FACE) | (1 << GLOBE))) != 0 ||
+    bool desktopKinetic = animate && ((tiles[FACE].visible && (sound.energy>.003f || song.playing || !p.tape || p.signal==1 || p.signal==2 || p.signal==4)) ||
                                       (p.analog && (p.widgets & (1 << CLOCK)) != 0) ||
                                       ((p.widgets & (1 << MUSIC)) != 0 && (song.playing || sound.energy > 0.003f)));
     bool continuousMotion = motion.hasActiveAnimation() || (tiles[DOCK].visible && motion.dockNeedsPaint) ||
@@ -1579,8 +1741,8 @@ void tick() {
                             (previewVideoWant && !paused);
     if (continuousMotion) {
         setTimerRate(16);
-    } else if (listen || live || (animate && p.effect)) {
-        setTimerRate(min(33, frame));
+    } else if (listen || live || (animate && wallRenderActive() && particlesEnabled()) || (active && tiles[GLOBE].visible)) {
+        setTimerRate(live || (animate && wallRenderActive() && particlesEnabled() && !sparse()) ? min(33,frame) : 33);
     } else if (p.top || expanded) {
         setTimerRate(80);
     } else if (studioOn) {

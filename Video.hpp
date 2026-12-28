@@ -32,7 +32,9 @@ struct VideoRuntime {
     bool attempted = false;
     bool started = false;
 
+    std::mutex startLock;
     bool ensure() {
+        std::lock_guard<std::mutex> guard(startLock);
         if (started) return true;
         if (attempted) return false;
         attempted = true;
@@ -266,6 +268,7 @@ inline Pic extractVideoPoster(const wstring &path, int maxDim = 900) {
     IMFAttributes *attrs = nullptr;
     if (FAILED(videoRuntime.fnCreateAttributes(&attrs, 2)) || !attrs) return {};
     attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    attrs->SetUINT32(MF_LOW_LATENCY, TRUE); // Bound decoded frames queued ahead of the wallpaper clock.
     attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
 
     IMFSourceReader *reader = nullptr;
@@ -385,10 +388,12 @@ struct LiveVideo {
     bool usingGpu = false;
     uint32_t gpuGen = 0;
     ID3D11Texture2D *gpuRing[2]{nullptr, nullptr};
-    std::vector<uint8_t> cpuRing[2];
+    std::vector<uint8_t> cpuPixels;
 
     // Optional downscaled preview buffer for Studio Hero / Wallpapers / Stage
-    std::vector<uint8_t> previewPx[2];
+    // CPU access on both sides is serialized by frameLock; only the GPU needs two textures.
+    std::vector<uint8_t> previewPx;
+    bool trimPreview = false; // UI thread only
     int previewW = 0, previewH = 0;
     uint64_t previewSeq = 0;
     // UI-thread owned GDI+ bitmap backed by uiPreviewData
@@ -397,20 +402,21 @@ struct LiveVideo {
     uint64_t uiPreviewSeq = 0;
     Pic uiPreviewBmp;
 
-    LiveVideo() {
+    const bool previewOnly;
+    explicit LiveVideo(bool only = false) : previewOnly(only) {
         InitializeCriticalSection(&frameLock);
         lockInit = true;
     }
 
     ~LiveVideo() {
-        close();
+        close(INFINITE);
         if (lockInit) {
             DeleteCriticalSection(&frameLock);
             lockInit = false;
         }
     }
 
-    bool isOpen() const { return thread != nullptr && !path.empty() && !failedFlag.load(); }
+    bool isOpen() const { return thread != nullptr && !path.empty() && !stopFlag.load() && !failedFlag.load(); }
 
     void setPaused(bool pause) {
         bool prev = pausedFlag.exchange(pause);
@@ -420,6 +426,22 @@ struct LiveVideo {
     void setWantPreview(bool want) {
         bool prev = wantPreview.exchange(want);
         if (!prev && want && wakeEvent) SetEvent(wakeEvent);
+        if (want) { trimPreview=false; return; }
+        if (prev) {
+            trimPreview=true;
+            uiPreviewBmp.reset();
+            std::vector<uint8_t>().swap(uiPreviewData);
+            uiPreviewW=uiPreviewH=0;
+            uiPreviewSeq=0;
+        }
+        // Never block a mouse event on the decoder; retry on the next sync.
+        if (trimPreview && TryEnterCriticalSection(&frameLock)) {
+            std::vector<uint8_t>().swap(previewPx);
+            previewW=previewH=0;
+            previewSeq=0;
+            trimPreview=false;
+            LeaveCriticalSection(&frameLock);
+        }
     }
 
     void setMaxFps(int fps) { maxFps.store(std::clamp(fps, 15, 60)); }
@@ -429,11 +451,11 @@ struct LiveVideo {
             close();
             return false;
         }
-        if (thread && path == filePath && allowHardware == hw && !failedFlag.load()) {
+        if (isOpen() && path == filePath && allowHardware == hw) {
             setPaused(startPaused);
             return true;
         }
-        close();
+        if (!close()) return false; // sync retries on the next tick
         if (!PathMatchSpecW(filePath.c_str(), L"*.gif") && !videoRuntime.ensure()) return false;
 
         path = filePath;
@@ -444,7 +466,7 @@ struct LiveVideo {
         frameSeq.store(0);
         uiPreviewSeq = 0;
         uiPreviewBmp.reset();
-        uiPreviewData.clear();
+        std::vector<uint8_t>().swap(uiPreviewData);
         uiPreviewW = uiPreviewH = 0;
 
         wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -456,11 +478,13 @@ struct LiveVideo {
         return true;
     }
 
-    void close() {
+    // Never discard the rings or event while the reader is still inside Media Foundation.
+    // Normal scene changes poll, process teardown joins the worker.
+    bool close(DWORD wait=0) {
         stopFlag.store(true);
         if (wakeEvent) SetEvent(wakeEvent);
         if (thread) {
-            WaitForSingleObject(thread, 4000);
+            if (WaitForSingleObject(thread,wait)!=WAIT_OBJECT_0) return false;
             CloseHandle(thread);
             thread = nullptr;
         }
@@ -471,9 +495,9 @@ struct LiveVideo {
         EnterCriticalSection(&frameLock);
         for (int i = 0; i < 2; ++i) {
             safeRelease(gpuRing[i]);
-            cpuRing[i].clear();
-            previewPx[i].clear();
         }
+        std::vector<uint8_t>().swap(cpuPixels);
+        std::vector<uint8_t>().swap(previewPx);
         vidW = vidH = previewW = previewH = 0;
         previewSeq = 0;
         usingGpu = false;
@@ -481,12 +505,13 @@ struct LiveVideo {
         readIdx = 0;
         LeaveCriticalSection(&frameLock);
         uiPreviewBmp.reset();
-        uiPreviewData.clear();
+        std::vector<uint8_t>().swap(uiPreviewData);
         uiPreviewW = uiPreviewH = 0;
         uiPreviewSeq = 0;
         path.clear();
         frameSeq.store(0);
         failedFlag.store(false);
+        return true;
     }
 
     // Presents newest decoded frame to WallCompositor (zero-copy GPU when active).
@@ -496,14 +521,14 @@ struct LiveVideo {
         if (cur == 0 || cur == lastSeq) return false;
 
         bool ok = false;
-        EnterCriticalSection(&frameLock);
+        if (!TryEnterCriticalSection(&frameLock)) return false;
         int idx = readIdx;
         int w = vidW, h = vidH;
         if (w > 0 && h > 0) {
             if (usingGpu && gpuRing[idx] && gpuGen == compositor.deviceGen) {
                 ok = wc.presentMediaTexture(hwnd, gpuRing[idx], 0, w, h, screenW, screenH);
-            } else if (!cpuRing[idx].empty()) {
-                ok = wc.presentMediaBgra(hwnd, cpuRing[idx].data(), w, h, w * 4, screenW, screenH);
+            } else if (!usingGpu && cpuPixels.size()==size_t(w)*h*4) {
+                ok = wc.presentMediaBgra(hwnd, cpuPixels.data(), w, h, w * 4, screenW, screenH);
             }
         }
         LeaveCriticalSection(&frameLock);
@@ -519,13 +544,12 @@ struct LiveVideo {
         if (cur == 0 || cur == lastSeq) return false;
 
         bool ok = false;
-        EnterCriticalSection(&frameLock);
-        int idx = readIdx;
-        if (vidW > 0 && vidH > 0 && !cpuRing[idx].empty()) {
-            coverBlitBgraOpaque(cpuRing[idx].data(), vidW, vidH, dst.data, dst.w, dst.h);
+        if (!TryEnterCriticalSection(&frameLock)) return false;
+        if (!usingGpu && vidW > 0 && vidH > 0 && cpuPixels.size()==size_t(vidW)*vidH*4) {
+            coverBlitBgraOpaque(cpuPixels.data(), vidW, vidH, dst.data, dst.w, dst.h);
             ok = true;
-        } else if (previewW > 0 && previewH > 0 && !previewPx[idx].empty()) {
-            coverBlitBgraOpaque(previewPx[idx].data(), previewW, previewH, dst.data, dst.w, dst.h);
+        } else if (previewW > 0 && previewH > 0 && !previewPx.empty()) {
+            coverBlitBgraOpaque(previewPx.data(), previewW, previewH, dst.data, dst.w, dst.h);
             ok = true;
         }
         LeaveCriticalSection(&frameLock);
@@ -540,9 +564,8 @@ struct LiveVideo {
         if (cur == 0) return uiPreviewBmp.get();
         if (cur == uiPreviewSeq && uiPreviewBmp) return uiPreviewBmp.get();
 
-        EnterCriticalSection(&frameLock);
-        int idx = readIdx;
-        if (previewW > 0 && previewH > 0 && previewSeq > 0 && !previewPx[idx].empty()) {
+        if (!TryEnterCriticalSection(&frameLock)) return uiPreviewBmp.get();
+        if (previewW > 0 && previewH > 0 && previewSeq > 0 && !previewPx.empty()) {
             if (uiPreviewW != previewW || uiPreviewH != previewH || !uiPreviewBmp) {
                 uiPreviewBmp.reset();
                 uiPreviewW = previewW;
@@ -551,14 +574,14 @@ struct LiveVideo {
                 uiPreviewBmp.reset(new Bitmap(uiPreviewW, uiPreviewH, uiPreviewW * 4,
                                               PixelFormat32bppPARGB, uiPreviewData.data()));
             }
-            if (previewPx[idx].size() == uiPreviewData.size()) {
-                memcpy(uiPreviewData.data(), previewPx[idx].data(), uiPreviewData.size());
+            if (previewPx.size() == uiPreviewData.size()) {
+                memcpy(uiPreviewData.data(), previewPx.data(), uiPreviewData.size());
                 uiPreviewSeq = cur;
             }
-        } else if (!usingGpu && vidW > 0 && vidH > 0 && !cpuRing[idx].empty()) {
+        } else if (!usingGpu && vidW > 0 && vidH > 0 && cpuPixels.size()==size_t(vidW)*vidH*4) {
             int dw = 0, dh = 0;
             std::vector<uint8_t> tmp;
-            downsampleBgraOpaque(cpuRing[idx].data(), vidW * 4, vidW, vidH, tmp, dw, dh, 1280);
+            downsampleBgraOpaque(cpuPixels.data(), vidW * 4, vidW, vidH, tmp, dw, dh, 1280);
             if (dw > 0 && dh > 0 && !tmp.empty()) {
                 if (uiPreviewW != dw || uiPreviewH != dh || !uiPreviewBmp) {
                     uiPreviewBmp.reset();
@@ -726,9 +749,9 @@ private:
                             usingGpu = false;
                             vidW = cw;
                             vidH = ch;
-                            cpuRing[wi] = canvas;
-                            if (wantPreview.load() || frameSeq.load() == 0) {
-                                downsampleBgraOpaque(cpuRing[wi].data(), cw * 4, cw, ch, previewPx[wi],
+                            cpuPixels = canvas;
+                            if (wantPreview.load()) {
+                                downsampleBgraOpaque(cpuPixels.data(), cw * 4, cw, ch, previewPx,
                                                      previewW, previewH, 1280);
                                 previewSeq = frameSeq.load() + 1;
                             }
@@ -817,11 +840,11 @@ private:
                 usingGpu = false;
                 vidW = w;
                 vidH = h;
-                cpuRing[wi].resize(size_t(w) * size_t(h) * 4);
+                cpuPixels.resize(size_t(w) * size_t(h) * 4);
                 copyBgrxToBgraOpaque(static_cast<const uint8_t *>(bd.Scan0), int(bd.Stride),
-                                     cpuRing[wi].data(), w, h);
-                if (wantPreview.load() || frameSeq.load() == 0) {
-                    downsampleBgraOpaque(cpuRing[wi].data(), w * 4, w, h, previewPx[wi], previewW, previewH, 1280);
+                                     cpuPixels.data(), w, h);
+                if (wantPreview.load()) {
+                    downsampleBgraOpaque(cpuPixels.data(), w * 4, w, h, previewPx, previewW, previewH, 1280);
                     previewSeq = frameSeq.load() + 1;
                 }
                 readIdx = wi;
@@ -858,6 +881,7 @@ private:
                     IMFAttributes *attrs = nullptr;
                     if (SUCCEEDED(videoRuntime.fnCreateAttributes(&attrs, 4)) && attrs) {
                         attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+                        attrs->SetUINT32(MF_LOW_LATENCY, TRUE); // Bound decoded frames queued ahead of the wallpaper clock.
                         attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
                         attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, mgr);
                         hr = videoRuntime.fnCreateSourceReaderFromURL(path.c_str(), attrs, &reader);
@@ -894,6 +918,7 @@ private:
             IMFAttributes *attrs = nullptr;
             if (FAILED(videoRuntime.fnCreateAttributes(&attrs, 2)) || !attrs) return false;
             attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+            attrs->SetUINT32(MF_LOW_LATENCY, TRUE); // Bound decoded frames queued ahead of the wallpaper clock.
             attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
             HRESULT hr = videoRuntime.fnCreateSourceReaderFromURL(path.c_str(), attrs, &reader);
             attrs->Release();
@@ -1073,6 +1098,10 @@ private:
             }
 
             // Copy decoded frame into double-buffered ring
+            if (stagingTex && !wantPreview.load()) {
+                safeRelease(stagingTex);
+                stagingW=stagingH=0;
+            }
             bool stored = false;
             bool needPreview = wantPreview.load() && (GetTickCount64() - lastPreviewTick >= 30 || frameSeq.load() == 0);
 
@@ -1115,7 +1144,7 @@ private:
                                         compositor.ctx->CopySubresourceRegion(
                                             gpuRing[wi], 0, 0, 0, 0, srcTex, subIdx, &sbox);
                                         // Only do CPU staging readback when Studio/Stage actively needs a preview!
-                                        if (needPreview) {
+                                        if (needPreview && wantPreview.load()) {
                                             if (!stagingTex || stagingW != w || stagingH != h) {
                                                 safeRelease(stagingTex);
                                                 D3D11_TEXTURE2D_DESC st{};
@@ -1139,7 +1168,7 @@ private:
                                                 if (SUCCEEDED(compositor.ctx->Map(stagingTex, 0, D3D11_MAP_READ, 0, &map))) {
                                                     downsampleBgraOpaque(static_cast<const uint8_t *>(map.pData),
                                                                          int(map.RowPitch), int(w), int(h),
-                                                                         previewPx[wi], previewW, previewH, 1280);
+                                                                         previewPx, previewW, previewH, 1280);
                                                     compositor.ctx->Unmap(stagingTex, 0);
                                                     previewSeq = frameSeq.load() + 1;
                                                     lastPreviewTick = GetTickCount64();
@@ -1182,11 +1211,13 @@ private:
                         usingGpu = false;
                         vidW = int(w);
                         vidH = int(h);
-                        cpuRing[wi].resize(size_t(w) * size_t(h) * 4);
-                        copyBgrxToBgraOpaque(ptr, int(pitch), cpuRing[wi].data(), int(w), int(h));
-                        if (needPreview) {
-                            downsampleBgraOpaque(cpuRing[wi].data(), int(w) * 4, int(w), int(h),
-                                                 previewPx[wi], previewW, previewH, 1280);
+                        if (!previewOnly) {
+                            cpuPixels.resize(size_t(w) * size_t(h) * 4);
+                            copyBgrxToBgraOpaque(ptr, int(pitch), cpuPixels.data(), int(w), int(h));
+                        }
+                        if (needPreview && wantPreview.load()) {
+                            downsampleBgraOpaque(ptr, int(pitch), int(w), int(h),
+                                                 previewPx, previewW, previewH, 1280);
                             previewSeq = frameSeq.load() + 1;
                             lastPreviewTick = GetTickCount64();
                         }
@@ -1226,11 +1257,11 @@ struct VideoManager {
     };
 
     LiveVideo desk;
-    LiveVideo uiPreview;
-    Pic posters[4];
-    wstring posterSrc[4];
-    wstring extractedPaths[3];
-    bool extractedChecked[3]{};
+    LiveVideo uiPreview{true};
+    Pic posters[BG_SLOTS+1];
+    wstring posterSrc[BG_SLOTS+1];
+    wstring extractedPaths[BUILTIN_BG];
+    bool extractedChecked[BUILTIN_BG]{};
 
     // Non-blocking background ffmpeg conversion state
     std::mutex convertLock;
@@ -1258,20 +1289,36 @@ struct VideoManager {
         return d;
     }
 
+    // UI thread only. Revalidate external files periodically, not on every paint and WM_TIMER.
+    struct PathCache { wstring path; Ticks next=0; };
+    PathCache cache[BG_SLOTS+1];
+    wstring customKey[2];
     wstring resolveSlotPath(int slot) {
-        if (slot < 0 || slot > 3) return L"";
-        if (slot == 3) {
-            if (p.custom.empty() || !isVideoFile(p.custom)) return L"";
-            if (isGifFile(p.custom)) {
-                return PathFileExistsW(p.custom.c_str()) ? p.custom : L"";
+        if (slot < 0 || slot > wallLib::deskSlot) return L"";
+        auto &entry=cache[slot];
+        Ticks n=now();
+        if (slot>=CUSTOM_BG && wallLib::pathFor(slot)!=customKey[slot-CUSTOM_BG]) {
+            entry.next=0;
+            customKey[slot-CUSTOM_BG]=wallLib::pathFor(slot);
+        }
+        if (n>=entry.next) {
+            entry.path=probeSlot(slot);
+            entry.next=n+1000;
+        }
+        return entry.path;
+    }
+    wstring probeSlot(int slot) {
+        if (slot < 0 || slot > wallLib::deskSlot) return L"";
+        if (slot >= CUSTOM_BG) {
+            const auto &file=wallLib::pathFor(slot);
+            if (file.empty() || !isVideoFile(file)) return L"";
+            if (!isGifFile(file)) {
+                wstring cached=videoCachePathFor(file);
+                if (!cached.empty() && PathFileExistsW(cached.c_str())) return cached;
             }
-            // Prefer cached H.264 MP4 when a converted file exists for p.custom.
-            wstring cached = videoCachePathFor(p.custom);
-            if (!cached.empty() && PathFileExistsW(cached.c_str())) return cached;
-            if (!PathFileExistsW(p.custom.c_str())) return L"";
-            if (!failedNativePath.empty() && _wcsicmp(failedNativePath.c_str(), p.custom.c_str()) == 0)
+            if (slot==CUSTOM_BG && !failedNativePath.empty() && _wcsicmp(failedNativePath.c_str(),file.c_str())==0)
                 return L"";
-            return p.custom;
+            return PathFileExistsW(file.c_str()) ? file : L"";
         }
         // 1. Local override alongside exe: <exeDir>\Art\Live<slot+1>.mp4
         wstring local = exeDir() + L"\\Art\\Live" + num(slot + 1) + L".mp4";
@@ -1298,61 +1345,81 @@ struct VideoManager {
 
     bool isConverting() const { return convertingFlag.load(); }
 
+    // The converter can be done while its completion message is still queued.
+    bool customImportPending() {
+        std::lock_guard<std::mutex> g(convertLock);
+        return convertingFlag.load() || pendingConvert.valid;
+    }
+
+    // The imported media belongs to the user. Release only our in-memory references.
+    void forgetCustom(bool desktop, bool preview) {
+        if (desktop) desk.close();
+        if (preview) uiPreview.close();
+        posters[CUSTOM_BG].reset();
+        posterSrc[CUSTOM_BG].clear();
+        cache[CUSTOM_BG] = {};
+        customKey[0].clear();
+        if (desktop) {
+            posters[wallLib::deskSlot].reset();
+            posterSrc[wallLib::deskSlot].clear();
+            cache[wallLib::deskSlot] = {};
+            customKey[1].clear();
+        }
+        failedNativePath.clear();
+    }
+
     wstring convertStatus() {
         std::lock_guard<std::mutex> g(convertLock);
         return convertStatusText;
     }
 
     Bitmap *posterFrame(int slot) {
-        if (slot < 0 || slot > 3) return nullptr;
+        if (slot < 0 || slot > wallLib::deskSlot) return nullptr;
         wstring vp = resolveSlotPath(slot);
         if (vp.empty()) return nullptr;
         if (posters[slot] && posterSrc[slot] == vp) return posters[slot].get();
         posterSrc[slot] = vp;
-        posters[slot] = extractVideoPoster(vp, 900);
-        if (!posters[slot] && slot == 3 && !isGifFile(vp) && vp == p.custom) {
+        // Packaged stills do not need a separate decoder for every tile in the gallery.
+        if (slot < BUILTIN_BG && vp == extractedPaths[slot])
+            posters[slot] = fromData(resource(101 + slot), 900);
+        else
+            posters[slot] = extractVideoPoster(vp, 900);
+        if (!posters[slot] && slot == CUSTOM_BG && !isGifFile(vp) && vp == p.custom) {
             failedNativePath = p.custom;
+            cache[CUSTOM_BG].next=0;
         }
-        if (!posters[slot] && slot < 3) posters[slot] = fromData(resource(101 + slot), 900);
+        if (!posters[slot] && slot < BUILTIN_BG) posters[slot] = fromData(resource(101 + slot), 900);
         return posters[slot].get();
     }
 
     Bitmap *liveFrame(int slot) {
-        if (slot < 0 || slot > 3) return nullptr;
+        if (slot < 0 || slot > wallLib::deskSlot) return nullptr;
         wstring vp = resolveSlotPath(slot);
         if (vp.empty()) return nullptr;
         // Reuse desktop player directly if it's already decoding this exact video!
         if (desk.isOpen() && desk.path == vp) {
-            desk.setWantPreview(true);
             if (auto *bm = desk.getPreviewBitmap()) return bm;
             return posterFrame(slot);
         }
-        // Otherwise use lightweight software preview player while Studio/Stage is visible.
-        if (!(uiPreview.failedFlag.load() && uiPreview.path == vp)) {
-            if (!uiPreview.isOpen() || uiPreview.path != vp) {
-                uiPreview.setWantPreview(true);
-                uiPreview.open(vp, false, paused);
-            } else {
-                uiPreview.setWantPreview(true);
-            }
+        // A crossfade paints two sources. Only sync() may switch the preview decoder.
+        if (uiPreview.isOpen() && uiPreview.path == vp) {
+            if (auto *bm = uiPreview.getPreviewBitmap()) return bm;
         }
-        if (auto *bm = uiPreview.getPreviewBitmap()) return bm;
         return posterFrame(slot);
     }
 
-    void cancelConversion() {
+    bool cancelConversion(DWORD wait=INFINITE) {
         convertCancel.store(true);
-        HANDLE proc = nullptr;
         HANDLE th = nullptr;
         {
             std::lock_guard<std::mutex> g(convertLock);
-            proc = convertProc;
+            if (convertProc) TerminateProcess(convertProc,1);
             th = convertThread;
-            convertThread = nullptr;
         }
-        if (proc) TerminateProcess(proc, 1);
         if (th) {
-            WaitForSingleObject(th, 3000);
+            if (WaitForSingleObject(th, wait)!=WAIT_OBJECT_0) return false;
+            std::lock_guard<std::mutex> g(convertLock);
+            convertThread = nullptr;
             CloseHandle(th);
         }
         convertingFlag.store(false);
@@ -1360,11 +1427,16 @@ struct VideoManager {
             std::lock_guard<std::mutex> g(convertLock);
             convertStatusText.clear();
         }
+        return true;
     }
 
     bool convertVideoAsync(const wstring &srcPath, const wstring &ffmpegPath) {
         if (srcPath.empty() || ffmpegPath.empty()) return false;
-        cancelConversion();
+        if (!cancelConversion(80)) {
+            convertingFlag.store(false);
+            notify(tr(L"Завершается предыдущая конвертация. Повторите импорт.",L"Previous conversion is closing. Try importing again."));
+            return false;
+        }
 
         uint64_t myGen = convertGen.fetch_add(1) + 1;
         convertCancel.store(false);
@@ -1374,7 +1446,7 @@ struct VideoManager {
         if (auto sl = shortName.find_last_of(L"\\/"); sl != wstring::npos) shortName.erase(0, sl + 1);
         {
             std::lock_guard<std::mutex> g(convertLock);
-            convertStatusText = L"Конвертация " + shortName + L"…";
+            convertStatusText = tr(L"Конвертация ", L"Converting ") + shortName + L"…";
             pendingConvert = PendingConvert{};
         }
 
@@ -1409,6 +1481,7 @@ struct VideoManager {
                     {
                         std::lock_guard<std::mutex> g(j->mgr->convertLock);
                         j->mgr->convertProc = pi.hProcess;
+                        if (j->mgr->convertCancel.load()) TerminateProcess(pi.hProcess,1);
                     }
                     WaitForSingleObject(pi.hProcess, 180000);
                     DWORD exitCode = 1;
@@ -1416,7 +1489,7 @@ struct VideoManager {
                     if (exitCode == STILL_ACTIVE) {
                         TerminateProcess(pi.hProcess, 1);
                         WaitForSingleObject(pi.hProcess, 2000);
-                        err = L"Превышено время конвертации видео";
+                        err = tr(L"Превышено время конвертации видео", L"Conversion timed out");
                     }
                     {
                         std::lock_guard<std::mutex> g(j->mgr->convertLock);
@@ -1429,13 +1502,13 @@ struct VideoManager {
                         if (MoveFileExW(tmpOut.c_str(), j->out.c_str(), MOVEFILE_REPLACE_EXISTING)) {
                             ok = true;
                         } else {
-                            err = L"Не удалось сохранить сконвертированное видео";
+                            err = tr(L"Не удалось сохранить сконвертированное видео", L"Could not save converted video");
                         }
                     } else if (err.empty() && !j->mgr->convertCancel.load()) {
-                        err = L"ffmpeg не смог декодировать файл";
+                        err = tr(L"ffmpeg не смог декодировать файл", L"ffmpeg could not decode this file");
                     }
                 } else {
-                    err = L"Не удалось запустить ffmpeg";
+                    err = tr(L"Не удалось запустить ffmpeg", L"Could not start ffmpeg");
                 }
                 if (!ok) DeleteFileW(tmpOut.c_str());
 
@@ -1444,7 +1517,7 @@ struct VideoManager {
                     poster = extractVideoPoster(j->out, 900);
                     if (!poster) {
                         ok = false;
-                        err = L"Конвертированное видео не открывается Media Foundation";
+                        err = tr(L"Конвертированное видео не открывается Media Foundation", L"Media Foundation could not open converted video");
                         DeleteFileW(j->out.c_str());
                     }
                 }
@@ -1485,30 +1558,30 @@ struct VideoManager {
             std::lock_guard<std::mutex> g(convertLock);
             convertThread = th;
         }
-        notify(L"Конвертация видео для аппаратного декодера…", 7000);
+        notify(tr(L"Конвертация видео для аппаратного декодера…", L"Converting for hardware decoding…"), 7000);
         return true;
     }
 
     int importAnyVideo(const wstring &filePath) {
         if (filePath.empty() || !isVideoFile(filePath) || !PathFileExistsW(filePath.c_str())) {
-            notify(L"Не удалось найти видеофайл");
+            notify(tr(L"Не удалось найти видеофайл", L"Video not found"));
             return VID_FAILED;
         }
         failedNativePath.clear();
+        cache[CUSTOM_BG].next=0;
 
         // 1. Native multi-frame animated GIF (zero external tools required).
         if (isGifFile(filePath)) {
             auto poster = extractVideoPoster(filePath, 900);
             if (!poster) {
-                notify(L"Не удалось открыть GIF-файл");
+                notify(tr(L"Не удалось открыть GIF-файл", L"Could not open GIF"));
                 return VID_FAILED;
             }
             p.custom = filePath;
-            p.wpePass = 0;
-            posters[3] = std::move(poster);
-            posterSrc[3] = filePath;
-            thumb[3].reset();
-            notify(L"GIF-обои загружены");
+            posters[CUSTOM_BG] = std::move(poster);
+            posterSrc[CUSTOM_BG] = filePath;
+            thumb[CUSTOM_BG].reset();
+            notify(tr(L"GIF-обои загружены", L"GIF wallpaper loaded"));
             return VID_READY;
         }
 
@@ -1517,11 +1590,10 @@ struct VideoManager {
         if (!cached.empty() && PathFileExistsW(cached.c_str())) {
             if (auto poster = extractVideoPoster(cached, 900)) {
                 p.custom = filePath;
-                p.wpePass = 0;
-                posters[3] = std::move(poster);
-                posterSrc[3] = cached;
-                thumb[3].reset();
-                notify(L"Видео загружено");
+                    posters[CUSTOM_BG] = std::move(poster);
+                posterSrc[CUSTOM_BG] = cached;
+                thumb[CUSTOM_BG].reset();
+                notify(tr(L"Видео загружено", L"Video loaded"));
                 return VID_READY;
             }
             DeleteFileW(cached.c_str());
@@ -1531,28 +1603,27 @@ struct VideoManager {
         //    and any MKV/WEBM/AVI whose codec is supported by installed Windows codecs).
         if (auto poster = extractVideoPoster(filePath, 900)) {
             p.custom = filePath;
-            p.wpePass = 0;
-            posters[3] = std::move(poster);
-            posterSrc[3] = filePath;
-            thumb[3].reset();
-            notify(L"Видео загружено");
+            posters[CUSTOM_BG] = std::move(poster);
+            posterSrc[CUSTOM_BG] = filePath;
+            thumb[CUSTOM_BG].reset();
+            notify(tr(L"Видео загружено", L"Video loaded"));
             return VID_READY;
         }
 
         // 4. Unsupported container/codec -> background H.264 MP4 transcoding via ffmpeg into VideoCache.
         wstring ffmpeg = findFfmpegExe();
         if (ffmpeg.empty()) {
-            notify(L"Формат не поддерживается Windows — установите ffmpeg (winget install Gyan.FFmpeg)", 5500);
+            notify(tr(L"Формат не поддерживается Windows — установите ffmpeg (winget install Gyan.FFmpeg)", L"Unsupported format. Install ffmpeg (winget install Gyan.FFmpeg)"), 5500);
             return VID_FAILED;
         }
         if (convertVideoAsync(filePath, ffmpeg)) return VID_CONVERTING;
-        notify(L"Не удалось запустить конвертацию видео");
+        notify(tr(L"Не удалось запустить конвертацию видео", L"Could not start conversion"));
         return VID_FAILED;
     }
 
     bool openCustom(const wstring &filePath) {
         if (importAnyVideo(filePath) != VID_READY) return false;
-        choice = 3;
+        choice = CUSTOM_BG;
         return true;
     }
 
@@ -1566,16 +1637,17 @@ struct VideoManager {
             pendingConvert = PendingConvert{};
         }
         if (!done.ok || !wp || done.outPath.empty() || !PathFileExistsW(done.outPath.c_str())) {
-            notify(done.error.empty() ? L"Не удалось сконвертировать видео" : done.error, 5000);
+            notify(done.error.empty() ? tr(L"Не удалось сконвертировать видео", L"Video conversion failed") : done.error, 5000);
             return false;
         }
         failedNativePath.clear();
-        p.custom = done.srcPath;
-        p.wpePass = 0;
-        posters[3] = std::move(done.poster);
-        posterSrc[3] = done.outPath;
-        thumb[3].reset();
-        notify(L"Видео готово и применено на стол");
+        cache[CUSTOM_BG].next=0;
+        wallLib::thumbs.clear();
+        if (p.custom!=done.srcPath || wallLib::find(done.srcPath)<0) return false;
+        posters[CUSTOM_BG] = std::move(done.poster);
+        posterSrc[CUSTOM_BG] = done.outPath;
+        thumb[CUSTOM_BG].reset();
+        notify(tr(L"Видео готово к просмотру", L"Video ready for preview"));
         return true;
     }
 
@@ -1600,7 +1672,7 @@ struct VideoManager {
                 }
             }
         } else {
-            if (desk.isOpen()) desk.close();
+            if (desk.thread) desk.close();
         }
 
         if (!prevPath.empty() && prevPath != deskPath) {
@@ -1613,17 +1685,20 @@ struct VideoManager {
                 }
             }
         } else {
-            if (uiPreview.isOpen()) uiPreview.close();
+            if (uiPreview.thread) uiPreview.close();
         }
     }
 
     void shutdown() {
+        wallLib::thumbs.stop();
         cancelConversion();
-        desk.close();
-        uiPreview.close();
+        desk.close(INFINITE);
+        uiPreview.close(INFINITE);
+        pendingConvert = PendingConvert{};
         for (auto &ps : posters) ps.reset();
         for (auto &s : posterSrc) s.clear();
         failedNativePath.clear();
+        cache[CUSTOM_BG].next=0;
         videoRuntime.shutdown();
     }
 };

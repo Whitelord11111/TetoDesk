@@ -1,5 +1,7 @@
 #pragma once
 #include "Stage.hpp"
+#include "QuickPanel.hpp"
+void startDesktopServices();
 
 bool confirm(const wstring &s) {
     if (testing) return false;
@@ -11,65 +13,247 @@ bool confirm(const wstring &s) {
 }
 
 struct Query {
+    static constexpr int W = 464, H = 204;
+    static constexpr int ID_CLOSE = 10, ID_CANCEL = 11, ID_SAVE = 12;
     wstring label, note, value;
-    bool done = false, ok = false, secret = false;
-    HWND edit;
-    HFONT font;
-    HBRUSH editBg;
-    int limit;
+    bool done = false, ok = false, secret = false, focused = true;
+    HWND edit = nullptr;
+    HFONT font = nullptr;
+    HBRUSH editBg = nullptr;
+    int limit = 64;
+    float z = 1.f;
+    Buttons btns;
+    Surface surf;
+    Ticks openAt = 0;
+    bool fading = false;
+    bool tracking = false;
 };
+
+void paintQuery(C &c, Query &q) {
+    c.day = p.light;
+    const bool light = p.light != 0;
+    // Deep smoked-obsidian / clean frosted-paper card surface (explicit palette -> bypass c.day inversion)
+    {
+        bool prevDay = c.day;
+        c.day = false;
+        if (light) {
+            c.fade(0.f, 0.f, float(Query::W), float(Query::H), 0.f, 0xfffcfcfd, 0xfff1f3f8, true);
+        } else {
+            c.fade(0.f, 0.f, float(Query::W), float(Query::H), 0.f, 0xff16171d, 0xff0d0e13, true);
+        }
+        c.radialGlow(36.f, 34.f, 110.f, op(ac, light ? 22 : 30));
+        c.hairlineTop(1.f, 0.f, float(Query::W - 2), 10.f, light ? 0xb0ffffff : 0x26ffffff);
+        c.box(0.5f, 0.5f, float(Query::W - 1), float(Query::H - 1), isWin11() ? 8.f : 12.f, 0,
+              light ? 0x1e000000 : 0x22ffffff, 1.f);
+        c.day = prevDay;
+    }
+
+    // Header badge + Teto mark + title + description + close button
+    c.box(20.f, 18.f, 30.f, 30.f, 9.f, op(ac, light ? 22 : 28), op(ac, light ? 52 : 76));
+    c.tetoMark(25.f, 23.f, 20.f, ac);
+    c.tx(q.label, 60.f, 16.f, 350.f, 24.f, 15.5f, fg, 1);
+    c.tx(q.note, 60.f, 40.f, 350.f, 18.f, 12.f, muted);
+
+    bool closeHot = c.hit(Query::ID_CLOSE, 418.f, 18.f, 28.f, 28.f);
+    bool closeDown = c.pressed(Query::ID_CLOSE);
+    if (closeHot || closeDown) {
+        c.box(418.f, 18.f, 28.f, 28.f, 8.f,
+              closeDown ? op(fg, light ? 28 : 30) : op(fg, light ? 16 : 18),
+              op(fg, light ? 22 : 24));
+    }
+    c.ic(0xe711, 432.f, 32.f, 11.5f, closeHot ? fg : muted);
+    c.line(20.f, 68.f, float(Query::W - 20), 68.f, edge);
+
+    // Custom rounded input field container (hosts borderless native EDIT centered inside)
+    {
+        bool prevDay = c.day;
+        c.day = false;
+        U fieldFill = light ? 0xffffffff : 0xff1c1d24;
+        if (q.focused) {
+            c.box(19.f, 83.f, 426.f, 44.f, 11.f, 0, op(ac, light ? 44 : 52), 2.5f);
+        }
+        c.box(20.f, 84.f, 424.f, 42.f, 10.f, fieldFill,
+              q.focused ? op(ac, 215) : (light ? 0x28000000 : edgeHi), q.focused ? 1.25f : 1.f);
+        c.day = prevDay;
+    }
+
+    // Footer: subtle keycap hint on left + interactive Cancel / crimson Save on right
+    float kx = 20.f;
+    kx += c.keycap(kx, 154.f, L"Enter", 20.f) + 6.f;
+    c.tx(tr(L"сохранить", L"save"), kx, 154.f, 70.f, 20.f, 11.f, dim);
+    kx += c.measureW(tr(L"сохранить", L"save"), 11.f) + 12.f;
+    c.keycap(kx, 154.f, L"Esc", 20.f);
+
+    // Cancel button
+    bool canHot = c.hit(Query::ID_CANCEL, 232.f, 146.f, 96.f, 36.f);
+    bool canDown = c.pressed(Query::ID_CANCEL);
+    {
+        auto st = c.g.Save();
+        if (canDown) {
+            c.g.TranslateTransform(280.f, 164.f);
+            c.g.ScaleTransform(0.97f, 0.97f);
+            c.g.TranslateTransform(-280.f, -164.f);
+        }
+        c.box(232.f, 146.f, 96.f, 36.f, 9.f,
+              canHot ? surfRaisedHi : surfRaised,
+              canHot ? edgeHi : edge);
+        if (!light) c.hairlineTop(232.f, 146.f, 96.f, 9.f, 0x16ffffff);
+        c.tx(tr(L"Отмена", L"Cancel"), 232.f, 146.f, 96.f, 36.f, 13.f, fg, 1, 1);
+        c.g.Restore(st);
+    }
+
+    // Primary crimson Save button
+    bool okHot = c.hit(Query::ID_SAVE, 338.f, 146.f, 106.f, 36.f);
+    bool okDown = c.pressed(Query::ID_SAVE);
+    {
+        auto st = c.g.Save();
+        if (okDown) {
+            c.g.TranslateTransform(391.f, 164.f);
+            c.g.ScaleTransform(0.97f, 0.97f);
+            c.g.TranslateTransform(-391.f, -164.f);
+        }
+        bool prevDay = c.day;
+        c.day = false;
+        U btnTop = okHot ? mix(ac, 0xffffffff, 0.14f) : ac;
+        U btnBot = okHot ? ac : mix(ac, 0xff000000, 0.14f);
+        c.fade(338.f, 146.f, 106.f, 36.f, 9.f, btnTop, btnBot, true);
+        c.box(338.f, 146.f, 106.f, 36.f, 9.f, 0, okHot ? 0x48ffffff : 0x26ffffff, 1.f);
+        c.hairlineTop(338.f, 146.f, 106.f, 9.f, 0x38ffffff);
+        wstring saveLbl = tr(L"Сохранить", L"Save");
+        float tw = c.measureW(saveLbl, 13.f, FONT_UI_MED);
+        float gw = min(92.f, 18.f + tw);
+        float gx = 338.f + (106.f - gw) * 0.5f;
+        c.ic(0xe73e, gx + 6.f, 164.f, 13.5f, 0xffffffff);
+        c.tx(saveLbl, gx + 17.f, 146.f, 106.f - (gx + 17.f - 338.f) - 4.f, 36.f, 13.f, 0xffffffff, 1, 0);
+        c.day = prevDay;
+        c.g.Restore(st);
+    }
+}
 
 LRESULT CALLBACK queryProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     auto *q = (Query *)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (m == WM_CREATE) {
         q = (Query *)((CREATESTRUCTW *)lp)->lpCreateParams;
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)q);
-        q->font = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        float z = max(1.f, q->z);
+        q->font = CreateFontW(-int(lroundf(15.f * z)), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, FONT_UI);
-        q->editBg = CreateSolidBrush(RGB(0x23, 0x23, 0x25));
+        q->editBg = CreateSolidBrush(p.light ? RGB(255, 255, 255) : RGB(0x1c, 0x1d, 0x24));
+        int ex = int(lroundf(34.f * z)), ey = int(lroundf(96.f * z));
+        int ew = int(lroundf(396.f * z)), eh = int(lroundf(20.f * z));
         q->edit = CreateWindowExW(0, L"EDIT", q->value.c_str(),
-                                  WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP |
-                                  (q->secret ? ES_PASSWORD : 0), 24, 80, 432,
-                                  32, h, (HMENU)3, inst, nullptr);
+                                  WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP |
+                                  (q->secret ? ES_PASSWORD : 0),
+                                  ex, ey, ew, eh, h, (HMENU)3, inst, nullptr);
         SendMessageW(q->edit, EM_SETLIMITTEXT, q->limit, 0);
         SendMessageW(q->edit, WM_SETFONT, (WPARAM)q->font, 1);
         SendMessageW(q->edit, EM_SETSEL, 0, -1);
         return 0;
     }
     if (q) switch (m) {
+        case WM_ERASEBKGND:
+            return 1;
         case WM_CTLCOLOREDIT: {
             HDC hdc = (HDC)wp;
-            SetTextColor(hdc, RGB(0xed, 0xed, 0xed));
-            SetBkColor(hdc, RGB(0x23, 0x23, 0x25));
+            SetTextColor(hdc, p.light ? RGB(22, 22, 28) : RGB(0xf2, 0xf2, 0xf5));
+            SetBkColor(hdc, p.light ? RGB(255, 255, 255) : RGB(0x1c, 0x1d, 0x24));
             return (LRESULT)q->editBg;
         }
+        case WM_COMMAND:
+            if (LOWORD(wp) == 3 && (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS)) {
+                q->focused = (HIWORD(wp) == EN_SETFOCUS);
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            return 0;
+        case WM_TIMER:
+            if (wp == 1 && q->fading) {
+                float raw = clamp(float(now() - q->openAt) / 135.f, 0.f, 1.f);
+                float t = MotionEngine::easeOut(raw);
+                SetLayeredWindowAttributes(h, 0, BYTE(clamp(int(lroundf(255.f * t)), 1, 255)), LWA_ALPHA);
+                if (raw >= 1.f) {
+                    q->fading = false;
+                    KillTimer(h, 1);
+                }
+            }
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps;
             auto dc = BeginPaint(h, &ps);
-            Surface s(480, 192);
-            {
-                C c(s.bitmap.get(), 1, nullptr, ink, STUDIO);
-                c.box(0, 0, 480, 192, 0, ink, edgeHi);
-                c.tetoMark(24, 20, 22, ac);
-                c.tx(q->label, 58, 16, 396, 26, 16, fg, 1);
-                c.tx(q->note, 58, 42, 396, 20, 12.5f, muted);
-                c.btn(-1, 212, 132, 108, 36, L"Отмена", 0, 0);
-                c.btn(-1, 332, 132, 124, 36, L"Сохранить", 0xe73e, 1);
+            RECT r{};
+            GetClientRect(h, &r);
+            q->surf.reset(max(1, int(r.right)), max(1, int(r.bottom)));
+            if (q->surf.bitmap) {
+                {
+                    C c(q->surf.bitmap.get(), q->z, &q->btns, 0, STUDIO);
+                    paintQuery(c, *q);
+                }
+                BitBlt(dc, 0, 0, r.right, r.bottom, q->surf.dc, 0, 0, SRCCOPY);
             }
-            BitBlt(dc, 0, 0, 480, 192, s.dc, 0, 0, SRCCOPY);
             EndPaint(h, &ps);
             return 0;
         }
-        case WM_LBUTTONUP: {
-            int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-            if (y >= 132 && y <= 168 && x >= 212 && x <= 456) {
-                q->ok = x >= 332;
-                q->done = true;
+        case WM_MOUSEMOVE: {
+            if (!q->tracking) {
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, h, 0};
+                TrackMouseEvent(&tme);
+                q->tracking = true;
+            }
+            float x = GET_X_LPARAM(lp) / q->z, y = GET_Y_LPARAM(lp) / q->z;
+            int id = q->btns.detect(x, y);
+            if (q->btns.hot != id) {
+                q->btns.hot = id;
+                InvalidateRect(h, nullptr, FALSE);
             }
             return 0;
         }
-        case WM_LBUTTONDOWN:
-            if (GET_Y_LPARAM(lp) < 68) SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, lp);
+        case WM_MOUSELEAVE:
+            q->tracking = false;
+            if (q->btns.hot != -1) {
+                q->btns.hot = -1;
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, q->btns.hot >= 0 ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        case WM_LBUTTONDOWN: {
+            float x = GET_X_LPARAM(lp) / q->z, y = GET_Y_LPARAM(lp) / q->z;
+            int id = q->btns.detect(x, y);
+            if (id >= 0) {
+                q->btns.down = id;
+                SetCapture(h);
+                InvalidateRect(h, nullptr, FALSE);
+            } else if (x >= 20.f && x <= 444.f && y >= 84.f && y <= 126.f) {
+                SetFocus(q->edit);
+            } else if (y < 68.f) {
+                SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, lp);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            float x = GET_X_LPARAM(lp) / q->z, y = GET_Y_LPARAM(lp) / q->z;
+            int down = q->btns.down;
+            q->btns.down = -1;
+            if (GetCapture() == h) ReleaseCapture();
+            int hit = q->btns.detect(x, y);
+            InvalidateRect(h, nullptr, FALSE);
+            if (down >= 0 && down == hit) {
+                if (down == Query::ID_SAVE) {
+                    q->ok = true;
+                    q->done = true;
+                } else if (down == Query::ID_CANCEL || down == Query::ID_CLOSE) {
+                    q->ok = false;
+                    q->done = true;
+                }
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            q->btns.down = -1;
+            InvalidateRect(h, nullptr, FALSE);
             return 0;
         case WM_CLOSE:
             q->done = true;
@@ -81,26 +265,52 @@ LRESULT CALLBACK queryProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 bool ask(wstring title, wstring desc, wstring &text, int limit, bool secret = false) {
     if (testing) return false;
     modal = true;
-    Query q{title, desc, text};
+    Query q{};
+    q.label = title;
+    q.note = desc;
+    q.value = text;
     q.limit = limit;
     q.secret = secret;
-    HWND prompt = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"TetoDesk.Query", L"Teto Desk",
-                                  WS_POPUP, (sw - 480) / 2, (sh - 192) / 2, 480, 192, mainWnd, nullptr, inst,
-                                  &q);
+    q.z = clamp(ds, 1.f, 2.f);
+    int pw = int(ceilf(Query::W * q.z));
+    int ph = int(ceilf(Query::H * q.z));
+    int px = displays::active.rect.left + (sw - pw) / 2;
+    int py = displays::active.rect.top + (sh - ph) / 2;
+    HWND prompt = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                                  L"TetoDesk.Query", L"Teto Desk", WS_POPUP,
+                                  px, py, pw, ph, mainWnd, nullptr, inst, &q);
     if (!prompt) {
         modal = false;
         return false;
     }
-    applyDarkFrame(prompt, true);
+    applyDarkFrame(prompt, true, p.light);
+    if (isWin11()) {
+        COLORREF bc = p.light ? RGB(206, 210, 222) : RGB(52, 54, 66);
+        DwmSetWindowAttribute(prompt, 34, &bc, sizeof(bc)); // DWMWA_BORDER_COLOR
+    } else {
+        int r = int(lroundf(24.f * q.z));
+        HRGN round = CreateRoundRectRgn(0, 0, pw + 1, ph + 1, r, r);
+        if (round && !SetWindowRgn(prompt, round, TRUE)) DeleteObject(round);
+    }
+    q.openAt = now();
+    q.fading = true;
+    SetLayeredWindowAttributes(prompt, 0, 1, LWA_ALPHA);
+    SetTimer(prompt, 1, 16, nullptr);
     EnableWindow(mainWnd, FALSE);
     ShowWindow(prompt, SW_SHOW);
     SetForegroundWindow(prompt);
     SetFocus(q.edit);
     MSG msg;
     while (!q.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_KEYDOWN && (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE)) {
-            q.ok = msg.wParam == VK_RETURN;
-            break;
+        if (msg.message == WM_KEYDOWN) {
+            if (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE) {
+                q.ok = msg.wParam == VK_RETURN;
+                break;
+            }
+            if (msg.wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                SendMessageW(q.edit, EM_SETSEL, 0, -1);
+                continue;
+            }
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -113,15 +323,62 @@ bool ask(wstring title, wstring desc, wstring &text, int limit, bool secret = fa
         if (secret) SecureZeroMemory(a.data(), a.size() * sizeof(wchar_t));
     }
     if (secret) SetWindowTextW(q.edit, L"");
+    KillTimer(prompt, 1);
     EnableWindow(mainWnd, TRUE);
     DestroyWindow(prompt);
-    DeleteObject(q.font);
+    if (q.font) DeleteObject(q.font);
     if (q.editBg) DeleteObject(q.editBg);
     modal = false;
     return q.ok;
 }
 
-wstring choose(bool pic, bool save = false, const wstring &initialDir = L"") {
+vector<wstring> chooseWallpapers(const wstring &initialDir = L"") {
+    vector<wstring> paths;
+    IFileOpenDialog *dialog=nullptr;
+    HRESULT hr=CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog));
+    if(FAILED(hr)) {
+        notify(tr(L"Перетащите файлы в Студию",L"Drag your files into Studio"));
+        return paths;
+    }
+    COMDLG_FILTERSPEC types[]={
+        {tr(L"Обои, видео и GIF",L"Wallpapers, videos and GIFs"),L"*.mp4;*.mov;*.wmv;*.mkv;*.webm;*.avi;*.m4v;*.flv;*.ts;*.ogv;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp"},
+        {tr(L"Изображения",L"Images"),L"*.png;*.jpg;*.jpeg;*.webp;*.bmp"},
+        {tr(L"Видео и GIF",L"Videos and GIFs"),L"*.mp4;*.mov;*.wmv;*.mkv;*.webm;*.avi;*.m4v;*.flv;*.ts;*.ogv;*.gif"}};
+    FILEOPENDIALOGOPTIONS opts=0;
+    dialog->GetOptions(&opts);
+    dialog->SetOptions(opts|FOS_ALLOWMULTISELECT|FOS_FORCEFILESYSTEM|FOS_FILEMUSTEXIST|FOS_NOCHANGEDIR);
+    dialog->SetFileTypes(ARRAYSIZE(types),types);
+    dialog->SetTitle(tr(L"Добавить свои обои",L"Add wallpapers"));
+    dialog->SetOkButtonLabel(tr(L"Добавить",L"Add"));
+    IShellItem *dir=nullptr;
+    if(!initialDir.empty() && SUCCEEDED(SHCreateItemFromParsingName(initialDir.c_str(),nullptr,IID_PPV_ARGS(&dir)))) {
+        dialog->SetFolder(dir);
+        dir->Release();
+    }
+    modal=true;
+    hr=dialog->Show(mainWnd);
+    modal=false;
+    IShellItemArray *results=nullptr;
+    if(SUCCEEDED(hr) && SUCCEEDED(dialog->GetResults(&results))) {
+        DWORD count=0;
+        results->GetCount(&count);
+        for(DWORD i=0;i<count;++i) {
+            IShellItem *item=nullptr;
+            if(FAILED(results->GetItemAt(i,&item)))continue;
+            PWSTR file=nullptr;
+            if(SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&file))) {
+                paths.emplace_back(file);
+                CoTaskMemFree(file);
+            }
+            item->Release();
+        }
+        results->Release();
+    }
+    dialog->Release();
+    return paths;
+}
+
+wstring choose(bool save) {
     wchar_t a[2048]{};
     if (save) wcscpy(a, L"Teto Desk.png");
     OPENFILENAMEW of{sizeof(of)};
@@ -129,14 +386,9 @@ wstring choose(bool pic, bool save = false, const wstring &initialDir = L"") {
     of.nMaxFile = 2048;
     of.lpstrFile = a;
     of.lpstrDefExt = save ? L"png" : nullptr;
-    of.lpstrInitialDir = initialDir.empty() ? nullptr : initialDir.c_str();
     of.lpstrFilter =
         save  ? L"PNG\0*.png\0\0"
-        : pic ? L"Обои, видео и GIF\0*.mp4;*.mov;*.wmv;*.mkv;*.webm;*.avi;*.m4v;*.flv;*.ts;*.ogv;*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp\0"
-                L"Видео и GIF\0*.mp4;*.mov;*.wmv;*.mkv;*.webm;*.avi;*.m4v;*.flv;*.ts;*.ogv;*.gif\0"
-                L"Изображения\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0"
-                L"Все файлы\0*.*\0\0"
-              : L"Программы и ярлыки\0*.exe;*.lnk;*.url\0Все файлы\0*.*\0\0";
+              : tr(L"Программы и ярлыки\0*.exe;*.lnk;*.url\0Все файлы\0*.*\0\0", L"Apps and shortcuts\0*.exe;*.lnk;*.url\0All files\0*.*\0\0");
     of.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST |
                (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST | OFN_NODEREFERENCELINKS);
     modal = true;
@@ -152,31 +404,31 @@ void savePlaylist() {
     dialog.hwndOwner = IsWindowVisible(mainWnd) ? mainWnd : nullptr;
     dialog.lpstrFile = path;
     dialog.nMaxFile = 2048;
-    dialog.lpstrFilter = L"Плейлист M3U\0*.m3u\0\0";
+    dialog.lpstrFilter = tr(L"Плейлист M3U\0*.m3u\0\0", L"M3U playlist\0*.m3u\0\0");
     dialog.lpstrDefExt = L"m3u";
     dialog.Flags = OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     modal = true;
     bool ok = GetSaveFileNameW(&dialog);
     modal = false;
     if (ok && PathMatchSpecW(path, L"*.m3u")) music::exportPlaylist(path);
-    else if (ok) notify(L"Укажите расширение .m3u");
+    else if (ok) notify(tr(L"Укажите расширение .m3u", L"Use the .m3u extension"));
 }
 void setupSpotify() {
     if (music::ui.busy || testing) return;
     if (music::ui.configured) {
-        if (confirm(L"Отключить синхронизацию Spotify и удалить сохранённый токен?"))
+        if (confirm(tr(L"Отключить синхронизацию Spotify и удалить сохранённый токен?", L"Disconnect Spotify and delete the saved token?")))
             music::configure({}, {});
         return;
     }
     wstring id, token;
-    if (!ask(L"Spotify · Client ID", L"Официальное приложение Spotify для Windows · OAuth PKCE", id, 32))
+    if (!ask(L"Spotify · Client ID", tr(L"Официальное приложение Spotify для Windows · OAuth PKCE", L"Spotify for Windows · OAuth PKCE"), id, 32))
         return;
-    if (!spotify::validClient(id)) return notify(L"Проверьте Client ID Spotify");
-    if (!ask(L"Spotify · Refresh token", L"user-read-currently-playing и user-library-modify", token, 8192, true))
+    if (!spotify::validClient(id)) return notify(tr(L"Проверьте Client ID Spotify", L"Check your Spotify client ID"));
+    if (!ask(L"Spotify · Refresh token", tr(L"user-read-currently-playing и user-library-modify", L"user-read-currently-playing and user-library-modify"), token, 8192, true))
         return;
     if (!spotify::tokenText(token)) {
         spotify::wipe(token);
-        return notify(L"Проверьте refresh token Spotify");
+        return notify(tr(L"Проверьте refresh token Spotify", L"Check your Spotify refresh token"));
     }
     music::configure(std::move(id), std::move(token));
 }
@@ -240,80 +492,222 @@ void toggleShowDesktop() {
     SendInput(4, seq, sizeof(INPUT));
 }
 
+void desktopNotice(const wchar_t *message) {
+    notify(message);
+    if (testing || !mainWnd || (IsWindowVisible(mainWnd) && !IsIconic(mainWnd))) return;
+    NOTIFYICONDATAW ni{sizeof(ni)};
+    ni.hWnd=mainWnd;
+    ni.uID=1;
+    ni.uFlags=NIF_INFO;
+    ni.dwInfoFlags=NIIF_INFO;
+    wcscpy(ni.szInfoTitle,L"TetoDesk");
+    lstrcpynW(ni.szInfo,message,int(std::size(ni.szInfo)));
+    Shell_NotifyIconW(NIM_MODIFY,&ni);
+}
+
+namespace inputLayout {
+constexpr UINT_PTR timer=5;
+struct Pending {
+    HWND window=nullptr;
+    DWORD tid=0;
+    HKL old=nullptr;
+    Ticks until=0;
+    bool waiting(HKL actual,Ticks t) const {return actual==old && t<until;}
+};
+inline Pending pending;
+inline void check() {
+    HWND fg=GetForegroundWindow();
+    DWORD tid=fg ? GetWindowThreadProcessId(fg,nullptr) : 0;
+    bool same=fg && fg==pending.window && tid==pending.tid;
+    HKL actual=GetKeyboardLayout(tid);
+    if(same && pending.waiting(actual,now())) return;
+    KillTimer(mainWnd,timer);
+    bool changed=same && actual && actual!=pending.old;
+    pending={};
+    if(changed && p.osd) {
+        island2::state.lastLang=hklLangName(actual);
+        island2::state.showLang(island2::state.lastLang);
+    }
+    motion.dockNeedsPaint=true;
+    if(tiles[BARR].visible) repaint(BARR);
+    if(tiles[ISLAND].visible) repaint(ISLAND);
+    setTimerRate(16);
+}
+}
+
+void switchKeyboardLayout() {
+    if (testing || inputLayout::pending.window) return;
+    int n = GetKeyboardLayoutList(0, nullptr);
+    if (n <= 1) {
+        notify(tr(L"Установлена одна раскладка клавиатуры", L"Only one keyboard layout is installed"));
+        return;
+    }
+    vector<HKL> list(static_cast<size_t>(n));
+    n = GetKeyboardLayoutList(n, list.data());
+    if (n <= 1) return;
+
+    HWND fg = GetForegroundWindow();
+    DWORD tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    HKL cur = GetKeyboardLayout(tid);
+    int curIdx = -1;
+    for (int i = 0; i < n; ++i) {
+        if (list[i] == cur) {
+            curIdx = i;
+            break;
+        }
+    }
+    if (curIdx < 0) {
+        LANGID curLang = LOWORD(reinterpret_cast<uintptr_t>(cur));
+        for (int i = 0; i < n; ++i) {
+            if (LOWORD(reinterpret_cast<uintptr_t>(list[i])) == curLang) {
+                curIdx = i;
+                break;
+            }
+        }
+    }
+    HKL next = list[size_t((curIdx + 1) % n)];
+
+    if (!fg || !tid || !cur) return;
+    wchar_t cls[64]{};
+    GetClassNameW(fg,cls,64);
+    bool shell=!_wcsicmp(cls,L"Progman") || !_wcsicmp(cls,L"WorkerW") ||
+               !_wcsicmp(cls,L"Shell_TrayWnd") || !_wcsicmp(cls,L"Shell_SecondaryTrayWnd") ||
+               !_wcsicmp(cls,tileClass);
+    GUITHREADINFO info{sizeof(info)};
+    HWND target=fg;
+    if(GetGUIThreadInfo(tid,&info) && info.hwndFocus &&
+       GetWindowThreadProcessId(info.hwndFocus,nullptr)==tid) target=info.hwndFocus;
+    if(GetForegroundWindow()!=fg) return;
+    bool sent=false;
+    if(shell) {
+        // Only the shell uses the OS shortcut. Never send it after a posted request.
+        INPUT seq[4]{};
+        for(auto &key:seq) key.type=INPUT_KEYBOARD;
+        seq[0].ki.wVk=seq[3].ki.wVk=VK_LWIN;
+        seq[1].ki.wVk=seq[2].ki.wVk=VK_SPACE;
+        seq[2].ki.dwFlags=seq[3].ki.dwFlags=KEYEVENTF_KEYUP;
+        sent=SendInput(4,seq,sizeof(INPUT))==4;
+    } else {
+        sent=PostMessageW(target,WM_INPUTLANGCHANGEREQUEST,0,reinterpret_cast<LPARAM>(next))!=FALSE;
+    }
+    if(!sent) {
+        desktopNotice(tr(L"Windows отклонила смену раскладки. Нажмите Win + Пробел.",
+                         L"Windows declined the layout change. Press Win + Space."));
+        return;
+    }
+    if(SetTimer(mainWnd,inputLayout::timer,25,nullptr))
+        inputLayout::pending={fg,tid,cur,now()+500};
+}
+
 void addPin(wstring path) {
     if (path.empty()) return;
     if (p.pins.size() >= MAX_PINS) {
-        notify(L"В доке уже 12 ярлыков");
+        notify(tr(L"В доке уже 12 ярлыков", L"The dock already has 12 shortcuts"));
         return;
     }
     if (std::any_of(p.pins.begin(), p.pins.end(), [&](auto &v) { return !_wcsicmp(v.c_str(), path.c_str()); })) {
-        notify(L"Ярлык уже в доке");
+        notify(tr(L"Ярлык уже в доке", L"Already pinned"));
         return;
     }
     p.pins.push_back(path);
     getPins();
-    notify(L"Добавлено в док");
+    notify(tr(L"Добавлено в док", L"Pinned to dock"));
 }
 
-void importArt(wstring path) {
-    if (path.empty()) return;
-    if (isVideoFile(path)) {
-        int res = VID_FAILED;
-        if (videoBridge.importAnyVideo)
-            res = videoBridge.importAnyVideo(path);
-        else if (videoBridge.openCustom && videoBridge.openCustom(path))
-            res = VID_READY;
-        if (res == VID_CONVERTING) return;
-        if (res != VID_READY) {
-            if (toastText.empty() || now() >= toastEnd) notify(L"Не удалось открыть видеофайл");
-            return;
-        }
-        int old = choice;
-        p.custom = path;
-        p.wpePass = 0;
-        thumb[3].reset();
-        choice = 3;
-        motion.onHeroChange(old, choice);
-        if (videoBridge.onSelect) videoBridge.onSelect(choice);
-        paintedPath.clear();
-        notify(isGifFile(path) ? L"GIF загружен" : L"Видео загружено");
-        return;
+bool importWallpapers(const vector<wstring> &paths) {
+    if(paths.empty()) return false;
+    int before=wallLib::size(), selected=-1;
+    for(const auto &file:paths) {
+        if(!isImageFile(file) && !isVideoFile(file)) continue;
+        wallLib::append(file);
+        selected=wallLib::find(file);
     }
-    Pic im;
-    {
-        Bitmap b(path.c_str(), FALSE);
-        if (b.GetLastStatus() == Ok) im = shrink(b, 900);
+    if(!wallLib::saveAdded(before)) {
+        notify(tr(L"Не удалось сохранить библиотеку обоев",L"Could not save your wallpaper library"));
+        return false;
     }
-    if (!im) im = loadImageWic(path, 900);
-    if (!im) {
-        notify(L"Не удалось открыть файл или формат не поддерживается");
-        return;
+    if(selected<0) {
+        notify(tr(L"Выберите изображения, видео или GIF",L"Select images, videos or GIFs"));
+        return false;
     }
-    int old = choice;
-    p.custom = path;
-    p.wpePass = 0;
-    thumb[3] = std::move(im);
-    choice = 3;
-    motion.onHeroChange(old, choice);
-    if (videoBridge.onSelect) videoBridge.onSelect(choice);
-    paintedPath.clear();
-    notify(L"Изображение загружено");
+    int added=wallLib::size()-before;
+    if(p.custom==wallLib::files[selected]) {
+        videoMgr.forgetCustom(false,true);
+        thumb[CUSTOM_BG].reset();
+        customImageRetry=0;
+    }
+    browseScene(BUILTIN_BG+selected);
+    wallLib::thumbs.clear();
+    if(paths.size()>1 || wallLib::size()>1) wallLib::visible=true;
+    const auto &file=wallLib::files[selected];
+    if(!preview(CUSTOM_BG)) {
+        if(isVideoFile(file) && !videoMgr.customImportPending() && PathFileExistsW(file.c_str()))
+            videoMgr.importAnyVideo(file);
+        else notify(tr(L"Файл добавлен, предпросмотр недоступен",L"File listed, preview unavailable"));
+    } else if(!added) notify(tr(L"Эти обои уже есть в библиотеке",L"Already in your library"));
+    else notify(fmt(tr(L"Добавлено обоев: %d", L"Wallpapers added: %d"),added));
+    if(page!=1 && paths.size()>1 && !testing)showStudio(1);
+    return true;
+}
+
+void importArt(const wstring &path) {
+    if(!path.empty()) importWallpapers({path});
+}
+
+bool canApplyScene() {
+    if(choice!=CUSTOM_BG) return true;
+    if(p.custom.empty()) return false;
+    if(preview(CUSTOM_BG)) return true;
+    if(isVideoFile(p.custom) && !videoMgr.customImportPending() && PathFileExistsW(p.custom.c_str())) {
+        const wstring file=p.custom;
+        return videoMgr.importAnyVideo(file)==VID_READY;
+    }
+    notify(tr(L"Обои недоступны. Проверьте файл или дождитесь импорта",L"Wallpaper unavailable. Check the file or wait for import"));
+    return false;
+}
+
+bool removeCustomWallpaper(const wstring &expected) {
+    if (expected.empty() || p.custom != expected || videoMgr.customImportPending()) return false;
+    const bool active = wallLib::selectedOnDesk();
+    const bool selected = choice == CUSTOM_BG;
+    const int pos=wallLib::find(expected);
+    if(pos>=0 && !wallLib::erase(pos)) return false;
+    if(active) {p.bg=0;p.applied.clear();}
+    if(selected) choice=p.bg;
+    if(selected || motion.heroFrom==CUSTOM_BG || motion.heroTo==CUSTOM_BG)
+        motion.snapHero(choice);
+    p.custom.clear();
+    if(p.bg==CUSTOM_BG) p.custom=p.applied;
+    else if(wallLib::size()) p.custom=wallLib::files[clamp(pos,0,wallLib::size()-1)];
+    p.resolveScene = 0;
+    if(active) paintedPath.clear();
+    customImageRetry = 0;
+    thumb[CUSTOM_BG].reset();
+    videoMgr.forgetCustom(active, selected);
+    wallLib::thumbs.clear();
+    return true;
 }
 
 void drops(HDROP files, int from) {
-    int n = DragQueryFileW(files, 0xffffffff, nullptr, 0);
-    wchar_t name[2048];
-    for (int i = 0; i < min(n, 12); i++)
-        if (DragQueryFileW(files, i, name, 2048)) {
-            if (from == STUDIO && (page == 0 || page == 1) && (isImageFile(name) || isVideoFile(name)))
-                importArt(name);
-            else if (from != DOCK || PathMatchSpecW(name, L"*.exe;*.lnk"))
-                addPin(name);
+    UINT n=DragQueryFileW(files,0xffffffff,nullptr,0);
+    bool pinsChanged=false;
+    vector<wstring> paths;
+    for(UINT i=0;i<n;++i) {
+        UINT len=DragQueryFileW(files,i,nullptr,0);
+        wstring name(len+1,L'\0');
+        if(!len || !DragQueryFileW(files,i,name.data(),len+1))continue;
+        name.resize(len);
+        if(from==STUDIO && (page==0 || page==1) && (isImageFile(name) || isVideoFile(name)))
+            paths.push_back(std::move(name));
+        else if(i<12 && (from!=DOCK || PathMatchSpecW(name.c_str(),L"*.exe;*.lnk"))) {
+            addPin(name);pinsChanged=true;
         }
+    }
     DragFinish(files);
+    if(!paths.empty()) importWallpapers(paths);
     settings(true);
-    updateDesk();
-    InvalidateRect(mainWnd, nullptr, FALSE);
+    if(pinsChanged)updateDesk();
+    if(mainWnd)InvalidateRect(mainWnd, nullptr, FALSE);
 }
 
 void adjust(Buttons &b, int id, float x, bool commit) {
@@ -324,7 +718,7 @@ void adjust(Buttons &b, int id, float x, bool commit) {
             if (id == A_VOLUME)
                 sound.levels(v);
             else if (id == A_SEEK) {
-                if (!song.hasTrackMeta || !song.canSeek || song.duration <= 0) return;
+                if (b.pressedTrack != trackGeneration || !song.hasTrackMeta || !song.canSeek || song.duration <= 0) return;
                 song.position = n * song.duration;
                 song.sample = now();
                 if (commit) seekTrack(snapshot(song), song.position);
@@ -366,15 +760,70 @@ POINT trayAnchorScreen(int id) {
     }
     POINT cur{};
     GetCursorPos(&cur);
-    return {cur.x, max(int(area.top) + 80, sh - 52)};
+    return {cur.x, max(int(area.top) + 80, int(displays::active.rect.bottom) - 52)};
 }
 
 void useAction(int id, int kind) {
     if (id < 1 || closing || modal) return;
+    if(kind==STUDIO && (id==A_COMMANDS || commands::visible)){
+        if(id==commands::ignoreId)return;
+        int idx=commands::startRow()+id-commands::first;
+        bool run=id>=commands::first && id<commands::first+commands::rows && idx<int(commands::items.size());
+        commands::visible=id==A_COMMANDS && !commands::visible;
+        if(commands::visible){commands::query.clear();commands::filter();}
+        studioButtons.down=studioButtons.hot=-1;
+        studioButtons.hits.clear();
+        InvalidateRect(mainWnd,nullptr,FALSE);
+        if(!run)return;
+        id=commands::items[idx].id;
+        if(id==A_LIBRARY) {
+            int pos=commands::items[idx].wallpaper;
+            if(pos>=0) browseScene(BUILTIN_BG+pos);
+            wallLib::visible=true;wallLib::reveal();
+            showStudio(1);
+            return;
+        }
+        if(id==commands::fps30){p.fps=30;settings(true);return;}
+    }
     if (id >= A_MARK && (kind == ISLAND || kind == MUSIC)) {
         auto &marks = music::ui.index.marks(song.key);
         if (std::binary_search(marks.begin(), marks.end(), id - A_MARK))
             seekTrack(snapshot(song), id - A_MARK);
+        return;
+    }
+    if(id>A_DAY && id<=A_DAY+31) {
+        auto dt=agenda::month;
+        if(!dt.wYear || id-A_DAY>agenda::days(dt))return;
+        dt.wDay=WORD(id-A_DAY);
+        auto value=agenda::notes[dt.wDay];
+        if(!ask(dateStr(dt,L"d MMMM yyyy"),tr(L"Заметка на дату. Очистите поле для удаления.",L"Note for this date. Clear to delete."),value,240))return;
+        if(value.empty() && !agenda::notes[dt.wDay].empty() && !confirm(tr(L"Удалить заметку?",L"Delete note?")))return;
+        if(!testing && !agenda::write(agenda::noteFile(),dt,value)){
+            notify(tr(L"Не удалось сохранить заметку",L"Could not save note"));return;
+        }
+        if(agenda::group(agenda::month)==agenda::group(dt))agenda::notes[dt.wDay]=value;
+        repaint(CALENDAR);return;
+    }
+    if(id==A_MONTH_BACK || id==A_MONTH_NEXT || id==A_TODAY) {
+        if(id==A_TODAY)agenda::loadMonth(today());
+        else agenda::loadMonth(agenda::month,id==A_MONTH_NEXT?1:-1);
+        repaint(CALENDAR);return;
+    }
+    if(id==A_TASK_PAGE || (id>=A_DELETE_TASK && id<A_DELETE_TASK+8) ||
+       (id>=A_REPEAT_TASK && id<A_REPEAT_TASK+8) || (id>=A_TODO && id<A_TODO+8)){
+        if(id==A_TASK_PAGE)agenda::firstTask=agenda::firstTask?0:4;
+        else {
+            int i=id>=A_REPEAT_TASK?id-A_REPEAT_TASK:id>=A_DELETE_TASK?id-A_DELETE_TASK:id-A_TODO;
+            if(i>=int(p.tasks.size()))return;
+            agenda::newDay(p,agenda::dateKey(today()));
+            if(id>=A_REPEAT_TASK)p.daily^=1<<i;
+            else if(id>=A_DELETE_TASK)agenda::erase(p,i);
+            else p.done^=1<<i;
+            if(agenda::firstTask>=int(p.tasks.size()))agenda::firstTask=0;
+            settings(true);
+        }
+        if(tiles[NOTES].visible)repaint(NOTES);
+        if(tiles[ISLAND].visible)repaint(ISLAND);
         return;
     }
     bool dirty = true, layout = false, hard = false;
@@ -392,14 +841,23 @@ void useAction(int id, int kind) {
     if (id >= A_WIDGET && id < A_WIDGET + COUNT) {
         p.widgets ^= 1 << (id - A_WIDGET);
         layout = true;
-    } else if (id >= A_SELECT && id < A_SELECT + 4) {
-        int old = choice;
-        choice = id - A_SELECT;
-        motion.onHeroChange(old, choice);
-        if (videoBridge.onSelect) videoBridge.onSelect(choice);
+    } else if (id>=A_LIBRARY_ITEM && id<A_LIBRARY_ITEM+wallLib::perPage+2) {
+        int row=id-A_LIBRARY_ITEM;
+        int pos=row<wallLib::perPage ? BUILTIN_BG+wallLib::first+row :
+            (wallLib::current()+row-wallLib::perPage+1)%wallLib::total();
+        if(!browseScene(pos)) return;
+        dirty=false;
+    } else if (id >= A_SELECT && id < A_SELECT + BG_SLOTS) {
+        int item=id-A_SELECT;
+        if(item==CUSTOM_BG) {
+            if(p.custom.empty()) return;
+            if(wallLib::size()>1)wallLib::visible=true;
+            item+=max(0,wallLib::find(p.custom));
+        }
+        if(!browseScene(item)) return;
         dirty = false;
         if (kind == ISLAND) {
-            p.bg = choice;
+            wallLib::apply();
             p.wall = 1;
             p.wpePass = 0;
             layout = dirty = true;
@@ -436,12 +894,11 @@ void useAction(int id, int kind) {
             setTimerRate(16);
         }
         return;
-    } else if (id >= A_TODO && id < A_TODO + int(p.tasks.size())) {
-        p.done ^= 1 << (id - A_TODO);
-        layout = true;
     } else
         switch (id) {
         case A_HIDE:
+            ShowWindow(mainWnd,SW_MINIMIZE);
+            return;
         case A_TO_TRAY:
             hideStudio();
             return;
@@ -451,40 +908,124 @@ void useAction(int id, int kind) {
         case A_EXIT:
             PostMessageW(mainWnd, WM_APP + 88, 0, 0);
             return;
+        case A_LANG:
+            p.language=!p.language;
+            english.store(p.language!=0);
+            weather=Weather{};
+            weatherDue=0;
+            getPins();
+            toastText.clear();
+            layout=true;
+            break;
+        case A_THEME:
+            p.light=!p.light;
+            applyDarkFrame(mainWnd,true,p.light);
+            break;
+        case A_SCREEN: {
+            modal=true;
+            bool picked=displays::selectScreen();
+            modal=false;
+            if(!picked) return;
+            syncTaskbar(true);
+            gOrigWorkArea={};
+            dockBarFill=false;
+            layout=hard=true;
+            break;
+        }
+        case A_RECOVER:
+        case A_SAFE: {
+            bool recover=id==A_RECOVER;
+            quick::hide();
+            if(showWnd)finishShow();
+            recovery::safe=!recover && !recovery::safe;
+            recovery::rescue=recover;
+            if(!recovery::safe){
+                recovery::healthy();
+                recovery::begin(false);
+                startDesktopServices();
+            }
+            if(recover){p.dock=p.desk=1;settings(true);}
+            syncTaskbar(true);
+            deskCorner.destroy();
+            hiddenDock=dockBarFill=expanded=false;
+            motion.dockHideT=0;
+            motion.snapIsland(false);
+            if(!testing)showStudio(0);
+            layoutDock();
+            updateDesk(true);
+            nextCheck=0;
+            setTimerRate(16);
+            notify(recover?tr(L"Док восстановлен. Панель Windows доступна до перезапуска",L"Dock restored. Windows taskbar kept for this session"):
+                recovery::safe?tr(L"Безопасный режим. Настройки сохранены",L"Safe mode. Layout preserved"):tr(L"Обычный режим",L"Normal mode"));
+            return;
+        }
         case A_ENABLE:
+            if(recovery::safe){p.desk=1;settings(true);useAction(A_SAFE,kind);return;}
             p.desk = !p.desk;
             layout = true;
-            notify(p.desk ? L"Рабочий стол включён" : L"Элементы Teto Desk скрыты");
+            notify(p.desk ? tr(L"Рабочий стол включён", L"Desktop enabled") : tr(L"Элементы Teto Desk скрыты", L"TetoDesk hidden"));
             break;
         case A_APPLY:
-            p.bg = choice;
+            if(!canApplyScene())return;
+            wallLib::apply();
             p.wall = p.desk = 1;
             p.wpePass = 0;
             layout = true;
-            notify(L"Тема применена на рабочий стол");
+            notify(tr(L"Тема применена на рабочий стол", L"Wallpaper applied"));
             break;
         case A_STEP:
         case A_STEP_BACK: {
-            int n = p.custom.empty() ? 3 : 4;
-            int old = choice;
-            choice = (choice + n + (id == A_STEP ? 1 : -1)) % n;
-            motion.onHeroChange(old, choice);
-            if (videoBridge.onSelect) videoBridge.onSelect(choice);
-            dirty = false;
+            stepScene(id==A_STEP ? 1 : -1);
+            dirty=false;
             break;
         }
-        case A_IMPORT:
-            importArt(choose(true));
+        case A_LIBRARY:
+            wallLib::visible=!wallLib::visible;
+            if(wallLib::visible) wallLib::reveal();
+            else wallLib::thumbs.clear();
+            dirty=false;
             break;
+        case A_LIBRARY_BACK:
+        case A_LIBRARY_NEXT:
+            if(!wallLib::visible) return;
+            wallLib::first=clamp(wallLib::first+(id==A_LIBRARY_NEXT?1:-1)*wallLib::perPage,
+                                0,wallLib::pageStart(wallLib::size()-1));
+            studioButtons.down=-1;
+            dirty=false;
+            break;
+        case A_IMPORT:
+            if(!importWallpapers(chooseWallpapers()))return;
+            break;
+        case A_REMOVE_WALLPAPER: {
+            const auto file = p.custom;
+            if (file.empty()) return;
+            if (videoMgr.customImportPending()) {
+                notify(tr(L"Дождитесь окончания импорта видео", L"Wait for the video import to finish"));
+                return;
+            }
+            wstring question = tr(L"Удалить обои из TetoDesk?", L"Remove this wallpaper from TetoDesk?");
+            question += L"\n\n" + wstring(PathFindFileNameW(file.c_str())) + L"\n\n";
+            question += tr(L"Исходный файл останется на диске.", L"The original file will stay on disk.");
+            if (wallLib::selectedOnDesk())
+                question += tr(L"\nТекущая сцена сменится на «Протокол 04».", L"\nProtocol 04 will become the current scene.");
+            if (!confirm(question)) return;
+            layout = wallLib::selectedOnDesk();
+            if (!removeCustomWallpaper(file)) {
+                notify(tr(L"Не удалось удалить обои. Проверьте библиотеку", L"Could not remove wallpaper. Check the library"));
+                return;
+            }
+            notify(tr(L"Обои удалены из TetoDesk", L"Wallpaper removed from TetoDesk"));
+            break;
+        }
         case A_WPE_PASS:
             p.wpePass = !p.wpePass;
             layout = true;
-            notify(p.wpePass ? L"Режим Wallpaper Engine / внешних обоев включён"
-                             : L"Живые обои Teto Desk включены");
+            notify(p.wpePass ? tr(L"Режим Wallpaper Engine / внешних обоев включён", L"External wallpapers enabled")
+                             : tr(L"Живые обои Teto Desk включены", L"TetoDesk wallpapers enabled"));
             break;
         case A_WPE_IMPORT: {
             wstring wpeDir = findWallpaperEngineDir();
-            importArt(choose(true, false, wpeDir));
+            if(!importWallpapers(chooseWallpapers(wpeDir)))return;
             break;
         }
         case A_DOCK:
@@ -522,13 +1063,15 @@ void useAction(int id, int kind) {
             p.hover = !p.hover;
             break;
         case A_AUTOHIDE:
-            p.autohide = !p.autohide;
+            p.autohide=!dockAuto();
+            recovery::rescue=false;
             hiddenDock = false;
             wakeDock = now() + 1600;
             layout = true;
             break;
         case A_HIDETASKBAR:
-            p.hideTaskbar = !p.hideTaskbar;
+            p.hideTaskbar=!replaceBar();
+            recovery::rescue=false;
             layout = true;
             break;
         case A_COLLAPSE:
@@ -558,18 +1101,45 @@ void useAction(int id, int kind) {
             addPin(choose(false));
             layout = true;
             break;
+        case A_OVERLAYS:
+            p.overlays=!p.overlays;
+            layout=true;
+            fxTime=0;
+            if(showWnd)InvalidateRect(showWnd,nullptr,FALSE);
+            break;
         case A_PAUSE:
             flipPause();
+            // Recompose immediately, including the static legacy backing on Win10.
+            layout = true;
+            fxTime=0;
             dirty = false;
             if (showWnd) InvalidateRect(showWnd, nullptr, FALSE);
             break;
+        case A_GRID:
+            p.magnet=!p.magnet;
+            break;
+        case A_FLOAT:
+            p.floating=!p.floating;
+            layout=true;
+            break;
+        case A_MIXER:
+        case A_NETWORK:
+            quick::open(id==A_NETWORK);
+            return;
+        case A_ALIGN_WIDGETS: {
+            int movedCount=widgetGrid::tidyVisible();
+            layout=dirty=movedCount>0;
+            notify(movedCount?tr(L"Края виджетов выровнены",L"Widget edges aligned")
+                             :tr(L"Нет близких краёв для выравнивания",L"No nearby edges to align"));
+            break;
+        }
         case A_SNAP:
             for (int i = 0; i < WALL; i++) {
                 p.px[i] = p.py[i] = -1;
                 p.size[i] = 100;
             }
             layout = true;
-            notify(L"Позиции виджетов сброшены");
+            notify(tr(L"Позиции виджетов сброшены", L"Widget positions reset"));
             break;
         case A_STYLE:
             p.analog = !p.analog;
@@ -577,7 +1147,7 @@ void useAction(int id, int kind) {
             break;
         case A_CITY: {
             wstring city = p.city;
-            if (!ask(L"Город для погоды", L"Запрос в Open-Meteo, пустое поле отключает погоду", city, 64))
+            if (!ask(tr(L"Город для погоды", L"Weather location"), tr(L"Запрос в Open-Meteo, пустое поле отключает погоду", L"Uses Open-Meteo. Clear the field to disable weather."), city, 64))
                 return;
             p.city = city;
             weather = Weather{};
@@ -608,7 +1178,7 @@ void useAction(int id, int kind) {
                 focusEnd = 0;
             } else {
                 focusEnd = now() + Ticks(focusLeft()) * 1000;
-                if (p.osd) island2::state.showFocus(fmt(L"Фокус · %d мин", p.focus));
+                if (p.osd) island2::state.showFocus(fmt(tr(L"Фокус · %d мин", L"Focus · %d min"), p.focus));
             }
             layout = true;
             dirty = false;
@@ -626,21 +1196,28 @@ void useAction(int id, int kind) {
             remaining = 0;
             layout = true;
             break;
+        case A_NEW_DAILY:
         case A_NEW_TASK: {
             if (p.tasks.size() >= 8) {
-                notify(L"Сначала уберите завершённые задачи");
+                notify(tr(L"Сначала уберите завершённые задачи", L"Clear completed tasks first"));
                 return;
             }
             wstring s;
-            if (!ask(L"Новая задача", L"Хранится локально на этом компьютере", s, 120) || s.empty()) return;
+            if (!ask(id==A_NEW_DAILY?tr(L"Каждый день",L"Every day"):tr(L"Новая задача", L"New task"), tr(L"Хранится локально на этом компьютере", L"Stored locally on this computer"), s, 120) || s.empty()) return;
+            agenda::newDay(p,agenda::dateKey(today()));
+            int bit=1<<int(p.tasks.size());
+            p.done&=~bit;
+            p.daily=(p.daily&~bit)|(id==A_NEW_DAILY?bit:0);
             p.tasks.push_back(s);
+            auto sorted=agenda::order(p);
+            agenda::firstTask=std::find(sorted.begin(),sorted.end(),int(p.tasks.size()-1))-sorted.begin()>=4?4:0;
             layout = true;
             break;
         }
         case A_CLEAR_TASK:
             for (int i = int(p.tasks.size()) - 1; i >= 0; i--)
-                if (p.done & (1 << i)) p.tasks.erase(p.tasks.begin() + i);
-            p.done = 0;
+                if ((p.done & (1 << i)) && !(p.daily & (1 << i))) agenda::erase(p,i);
+            agenda::firstTask=0;
             layout = true;
             break;
         case A_AUDIO:
@@ -669,13 +1246,14 @@ void useAction(int id, int kind) {
             zenMode = !zenMode;
             layout = true;
             dirty = false;
-            notify(zenMode ? L"Режим дзен включён" : L"Режим дзен выключен");
+            notify(zenMode ? tr(L"Режим дзен включён", L"Zen mode on") : tr(L"Режим дзен выключен", L"Zen mode off"));
             break;
         case A_FOCUS_AUTOPAUSE:
             p.focusAutoPause = !p.focusAutoPause;
             break;
         case A_DOCK_TOP:
-            p.dockTop = !p.dockTop;
+            p.dockTop=!dockAbove();
+            recovery::rescue=false;
             if (p.dockTop) {
                 p.px[DOCK] = p.py[DOCK] = -1;
             }
@@ -686,6 +1264,9 @@ void useAction(int id, int kind) {
             toggleShowDesktop();
             dockOverlapped = false;
             hiddenDock = false;
+            return;
+        case A_SWITCH_KBD:
+            switchKeyboardLayout();
             return;
         case A_SYSTRAY:
         case A_SYSTRAY_BAR: {
@@ -749,15 +1330,16 @@ void useAction(int id, int kind) {
             layout = true;
             break;
         case A_FULL:
-            beginShow(1, kind == ISLAND || (kind == STUDIO && page == 1));
+            beginShow(1, kind == ISLAND || (kind == STUDIO && (page == 0 || page == 1)));
             return;
         case A_MUSIC_WALL:
+            if(!canApplyScene())return;
             p.wall = p.desk = 1;
             p.wpePass = 0;
             p.effect = 5;
-            p.bg = choice;
+            wallLib::apply();
             layout = true;
-            notify(L"Визуализатор включён на рабочем столе");
+            notify(tr(L"Визуализатор включён на рабочем столе", L"Visualizer applied to desktop"));
             break;
         case A_SCREENSHOT: {
             Surface s(1920, 1080);
@@ -765,24 +1347,30 @@ void useAction(int id, int kind) {
                 C c(s.bitmap.get(), 1, nullptr, bgSidebar, SHOW);
                 visual(c, p.mode, 0, 0, 1920, 1080, phase(), !p.audio);
             }
-            auto path = choose(true, true);
+            auto path = choose(true);
             if (!path.empty()) savePNG(s.bitmap.get(), path);
             return;
         }
         case A_STARTLINK:
             linked = startLink(true);
             return;
+        case A_EARLY:
         case A_AUTO: {
-            bool enable = !autoStart;
-            autoStart = startup(enable);
-            notify(autoStart == enable ? (enable ? L"Автозапуск включён" : L"Автозапуск отключён")
-                                       : L"Не удалось изменить автозапуск");
-            dirty = false;
+            using loginStart::Mode;
+            Mode want=id==A_AUTO ? (autoStart ? Mode::none : Mode::normal) :
+                      (loginStart::mode==Mode::early ? Mode::normal : Mode::early);
+            if(loginStart::mode==Mode::anotherCopy) {
+                notify(tr(L"Сначала отключите автозапуск в другой копии TetoDesk",L"Turn off startup in the other TetoDesk installation first"));
+                autoStart=loginStart::refresh();
+            } else if(!loginStart::change(want))
+                notify(tr(L"Windows не разрешила смену режима. Проверьте автозапуск.",L"Windows could not change the mode. Check startup settings."));
+            else notify(want==Mode::none ? tr(L"Автозапуск отключён", L"Startup disabled") : tr(L"Автозапуск включён", L"Startup enabled"));
+            dirty=false;
             break;
         }
         case A_SPLASH:
             p.splash = !p.splash;
-            if (!autoStart && p.splash) notify(L"Для приветствия включите автозапуск");
+            if (!autoStart && p.splash) notify(tr(L"Для приветствия включите автозапуск", L"Enable startup for the welcome screen"));
             break;
         case A_WELCOME:
             beginShow(2);
@@ -791,25 +1379,25 @@ void useAction(int id, int kind) {
             beginShow(3);
             return;
         case A_REBOOT:
-            if (confirm(L"Сохраните открытые документы. После заставки Windows начнёт перезагрузку.\n\n"
-                        L"Перезапустить компьютер через 10 секунд?"))
+            if (confirm(tr(L"Сохраните открытые документы. После заставки Windows начнёт перезагрузку.\n\n"
+                        L"Перезапустить компьютер через 10 секунд?", L"Save your work. Windows will restart after the countdown.\n\nRestart this computer in 10 seconds?")))
                 beginShow(4);
             return;
         case A_LOCK: {
-            if (choice == 3 && isVideoFile(p.custom)) {
-                notify(L"Для экрана блокировки выберите статичное изображение");
+            if (choice == CUSTOM_BG && isVideoFile(p.custom)) {
+                notify(tr(L"Для экрана блокировки выберите статичное изображение", L"Choose a still image for the lock screen"));
                 return;
             }
-            if (!confirm(L"Поставить «" + themeName(choice) +
-                         L"» на экран блокировки Windows? Вернуть прежний фон можно в настройках Windows."))
+            if (!confirm(tr(L"Поставить «", L"Set “") + themeName(choice) +
+                         tr(L"» на экран блокировки Windows? Вернуть прежний фон можно в настройках Windows.", L"” as the Windows lock screen? Restore your previous image in Windows Settings.")))
                 return;
-            wstring file = choice < 3 ? folder + L"\\" + files[choice] : p.custom;
-            if (choice < 3 && !writeData(file, resource(choice + 101))) {
-                notify(L"Не удалось сохранить обои");
+            wstring file = choice < BUILTIN_BG ? folder + L"\\" + files[choice] : p.custom;
+            if (choice < BUILTIN_BG && !writeData(file, resource(choice + 101))) {
+                notify(tr(L"Не удалось сохранить обои", L"Could not save wallpaper"));
                 return;
             }
             lockAsync(file);
-            notify(L"Применяю изображение…");
+            notify(tr(L"Применяю изображение…", L"Applying image…"));
             return;
         }
         case A_LOCK_SETTINGS:
@@ -818,8 +1406,8 @@ void useAction(int id, int kind) {
         case A_WE_PAUSE:
         case A_WE_PLAY:
             notify(!wpePath.empty() && run(wpePath, id == A_WE_PAUSE ? L"-control pause" : L"-control play")
-                       ? L"Команда передана Wallpaper Engine"
-                       : L"Не удалось связаться с Wallpaper Engine");
+                       ? tr(L"Команда передана Wallpaper Engine", L"Sent to Wallpaper Engine")
+                       : tr(L"Не удалось связаться с Wallpaper Engine", L"Could not reach Wallpaper Engine"));
             return;
         case A_ECO:
             p.eco = !p.eco;
@@ -827,12 +1415,12 @@ void useAction(int id, int kind) {
         case A_UPDATE_AUTO:
             p.updateCheck = !p.updateCheck;
             if (!p.updateCheck) updater::engine.hidePopup();
-            notify(p.updateCheck ? L"Автопроверка обновлений включена"
-                                 : L"Оповещения об обновлениях отключены");
+            notify(p.updateCheck ? tr(L"Автопроверка обновлений включена", L"Automatic update checks enabled")
+                                 : tr(L"Оповещения об обновлениях отключены", L"Update notifications disabled"));
             break;
         case A_UPDATE_CHECK:
             updater::engine.checkAsync(true);
-            notify(L"Проверка обновлений на GitHub…");
+            notify(tr(L"Проверка обновлений на GitHub…", L"Checking GitHub for updates…"));
             return;
         case A_UPDATE_NOW:
             updater::engine.downloadAndInstallAsync();
@@ -843,7 +1431,7 @@ void useAction(int id, int kind) {
         case A_UPDATE_MUTE:
             p.updateCheck = 0;
             updater::engine.hidePopup();
-            notify(L"Оповещения об обновлениях отключены (включить можно в Настройках)");
+            notify(tr(L"Оповещения об обновлениях отключены (включить можно в Настройках)", L"Notifications off. Enable them in Settings."));
             break;
         case A_UPDATE_WEB: {
             wstring url = updater::REPO_WEB_URL;
@@ -867,14 +1455,18 @@ void useAction(int id, int kind) {
             layout = true;
             break;
         case A_RESET:
-            if (!confirm(L"Сбросить виджеты, оформление и ярлыки дока? Задачи, город и автозапуск сохранятся."))
+            if (!confirm(tr(L"Сбросить виджеты, оформление и ярлыки дока? Задачи, город и автозапуск сохранятся.", L"Reset widgets, appearance and dock shortcuts? Tasks, city and startup settings will be kept.")))
                 return;
             {
                 Pref q;
                 q.tasks = p.tasks;
-                q.done = p.done;
+                q.done = p.done; q.daily=p.daily; q.taskDay=p.taskDay;
                 q.city = p.city;
                 q.splash = p.splash;
+                q.language=p.language;
+                q.display=p.display;
+                q.light=p.light;
+                q.custom=p.custom;
                 p = q;
                 defaults();
                 getPins();

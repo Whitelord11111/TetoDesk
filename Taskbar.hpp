@@ -212,7 +212,7 @@ struct Enumeration {
             app.key = key;
             app.path = path;
             app.name = id->path.empty() ? w.title : baseName(id->launcher.empty() ? id->path : id->launcher);
-            if (app.name.empty()) app.name = L"Приложение";
+            if (app.name.empty()) app.name = tr(L"Приложение", L"Application");
             groups.push_back(std::move(app));
             i = groups.end() - 1;
         }
@@ -238,11 +238,23 @@ bool requestWindowState(const AppWindow &w, WindowStateRequest request,
     return PostMessageW(w.handle, WM_SYSCOMMAND, restore ? SC_RESTORE : SC_MINIMIZE, 0) != FALSE;
 }
 
+// Only send one asynchronous close request. A successful post is not consent
+// to destroy an app that is still asking about unsaved changes.
+enum class CloseResult { Posted, Stale, Dialog, Denied, Failed };
+inline CloseResult requestClose(const AppWindow &w, decltype(&PostMessageW) post = PostMessageW) {
+    if (!w.valid()) return CloseResult::Stale;
+    if (!IsWindowEnabled(w.handle)) return CloseResult::Dialog;
+    SetLastError(ERROR_SUCCESS);
+    if (post(w.handle,WM_SYSCOMMAND,SC_CLOSE,0)) return CloseResult::Posted;
+    if (GetLastError()==ERROR_ACCESS_DENIED) return CloseResult::Denied;
+    return w.valid()?CloseResult::Failed:CloseResult::Stale;
+}
+
 // The UI revalidates both the frame PID and the hosted UWP process at the point of use.
 bool activateWindow(const AppWindow &w) {
     if (!w.valid()) return false;
     if (IsIconic(w.handle) && !requestWindowState(w, WindowStateRequest::Restore)) {
-        notify(L"Не удалось развернуть окно");
+        notify(tr(L"Не удалось развернуть окно", L"Could not restore window"));
         return false;
     }
     if (SetForegroundWindow(w.handle)) return true;
@@ -332,7 +344,7 @@ wstring friendlyName(const wstring &path, wstring name) {
         _wcsicmp(name.c_str(), PathFindFileNameW(path.c_str()))) return name;
     wchar_t dir[MAX_PATH]{};
     if (GetWindowsDirectoryW(dir, MAX_PATH) && canonical(path) == canonical(dir) + L"\\explorer.exe")
-        return L"Проводник";
+        return tr(L"Проводник", L"File Explorer");
     // System.FileDescription is localized. Cache along with the icon, never on hover.
     constexpr PROPERTYKEY description = {
         {0x0cef7d53, 0xfa64, 0x11d1, {0xa2, 0x03, 0x00, 0x00, 0xf8, 0x1f, 0xed, 0xee}}, 3};
@@ -517,13 +529,17 @@ int changeVolume(const VolumeRequest &request) {
             byPath.push_back({std::move(ctrl), state == AudioSessionStateActive});
         }
     }
+    auto rememberVolume=[&](int level){
+        if(level>=0 && exePaths.size()==1)mixMemory::save(mixMemory::file(),exePaths.front(),level);
+        return level;
+    };
     if (match.unique() && chosen) {
         Ref<ISimpleAudioVolume> level;
         DWORD pid = 0;
         if (chosen->GetProcessId(&pid) == S_OK && pid == selectedPid &&
             SUCCEEDED(chosen->QueryInterface(__uuidof(ISimpleAudioVolume), level.out()))) {
             for (auto &w : request.windows)
-                if (w.pid == pid && w.valid()) return setLevel(level.v, request.delta);
+                if (w.pid == pid && w.valid()) return rememberVolume(setLevel(level.v, request.delta));
         }
         return -1;
     }
@@ -539,7 +555,7 @@ int changeVolume(const VolumeRequest &request) {
                 if (r >= 0) lastPct = r;
             }
         }
-        if (lastPct >= 0) return lastPct;
+        if (lastPct >= 0) return rememberVolume(lastPct);
     }
     return -1;
 }
@@ -578,7 +594,12 @@ struct Tracker {
     DWORD threadId = 0;
     unsigned revision = 0;
     vector<wstring> requested;
-    bool refresh = true;
+    bool refresh = true, rescan = false;
+    void afterClose() {
+        std::lock_guard<std::mutex> guard(lock);
+        rescan=true;
+        if(wake) SetEvent(wake);
+    }
     vector<VolumeRequest> volumeQueue;
     vector<wstring> launches;
     wstring settingsBuffer, settingsFile;
@@ -723,6 +744,7 @@ struct Tracker {
         {
             std::lock_guard<std::mutex> guard(lock);
             reset = std::exchange(refresh, false);
+            if(std::exchange(rescan,false)) due=now()+100;
             requests.swap(volumeQueue);
             paths.swap(launches);
             data.swap(settingsBuffer);
@@ -835,7 +857,7 @@ void clickDockApp(DockApp app, bool forceNew = false) {
         return;
     case Click::Minimize:
         if (!requestWindowState(app.windows.front(), WindowStateRequest::Minimize))
-            notify(L"Не удалось свернуть окно");
+            notify(tr(L"Не удалось свернуть окно", L"Could not minimize window"));
         return;
     case Click::Focus:
         activateWindow(app.windows.front());

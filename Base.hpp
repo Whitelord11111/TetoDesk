@@ -50,7 +50,7 @@ using Ticks = ULONGLONG;
 constexpr float PI = 3.1415926536f, TAU = 2 * PI;
 // Strict 4px / 8px studio grid: 240 sidebar + 28 pad + 824 content + 28 pad = 1120x720.
 constexpr int DW = 1120, DH = 720, COUNT = 10;
-constexpr const wchar_t *APP_VERSION = L"2.3.1";
+constexpr const wchar_t *APP_VERSION = L"2.4.0";
 
 enum Kind {
     CLOCK,
@@ -80,15 +80,30 @@ constexpr int wmTray = WM_APP + 10, wmOpen = WM_APP + 11, wmMedia = WM_APP + 12,
               wmLock = WM_APP + 14, wmLyrics = WM_APP + 25, wmSysTray = WM_APP + 26,
               wmVideoReady = WM_APP + 27, wmVideoConverted = wmVideoReady, wmUpdate = WM_APP + 30;
 
-const wchar_t *names[] = {L"Часы", L"Сейчас играет", L"Визуализатор", L"Система", L"Погода",
-                          L"Мир",  L"Календарь",     L"Снежный шар",  L"Фокус",   L"Задачи"};
-const wchar_t *tit[] = {L"Протокол 04", L"Алый горизонт", L"Ночной сигнал"};
-const wchar_t *scene[] = {L"Резонанс", L"Сверхсвет", L"Сатурн", L"Кристалл",    L"Сияние",         L"Шёлк",
-                          L"Спектр",   L"Искры",     L"Пульс",  L"Осциллограф", L"Двойная спираль"};
-const wchar_t *files[] = {L"Nocturne.png", L"Dawn.png", L"Polar.png"};
-const wchar_t *modes[] = {L"Без эффекта", L"Лепестки", L"Снег", L"Волны", L"Сияние", L"Музыка", L"Ленты"};
-const wchar_t *pages[] = {L"Моя студия", L"Живые обои",        L"Виджеты",  L"Док и остров",
-                          L"Музыка",     L"Вход и перезапуск", L"Настройки"};
+inline std::atomic<bool> english{false};
+inline const wchar_t *tr(const wchar_t *ru, const wchar_t *en) { return english.load(std::memory_order_relaxed) ? en : ru; }
+struct Labels {
+    const wchar_t *ru[12], *en[12];
+    const wchar_t *operator[](int i) const { return tr(ru[i],en[i]); }
+};
+inline constexpr Labels names{{L"Часы", L"Сейчас играет", L"Визуализатор", L"Система", L"Погода",
+                          L"Мир",  L"Календарь",     L"Снежный шар",  L"Фокус",   L"Задачи"},
+    {L"Clock", L"Now playing", L"Visualizer", L"System", L"Weather", L"World clock", L"Calendar", L"Snow globe", L"Focus", L"Tasks"}};
+constexpr int BUILTIN_BG = 6, CUSTOM_BG = BUILTIN_BG, BG_SLOTS = BUILTIN_BG + 1;
+inline constexpr const wchar_t *sceneKeys[BG_SLOTS] = {
+    L"protocol-04", L"scarlet-horizon", L"night-signal", L"machine-love", L"teto-thinking", L"muse-dash", L"custom"
+};
+inline constexpr Labels tit{{L"Протокол 04", L"Алый горизонт", L"Ночной сигнал", L"Machine Love", L"Teto Thinking", L"Muse Dash"},
+    {L"Protocol 04", L"Scarlet Horizon", L"Night Signal", L"Machine Love", L"Teto Thinking", L"Muse Dash"}};
+inline constexpr Labels scene{{L"Резонанс", L"Сверхсвет", L"Сатурн", L"Кристалл",    L"Сияние",         L"Шёлк",
+                          L"Спектр",   L"Искры",     L"Пульс",  L"Осциллограф", L"Двойная спираль"},
+    {L"Resonance", L"Hyperlight", L"Saturn", L"Crystal", L"Aurora", L"Silk", L"Spectrum", L"Sparks", L"Pulse", L"Oscilloscope", L"Double Helix"}};
+const wchar_t *files[] = {L"Nocturne.png", L"Dawn.png", L"Polar.png", L"MachineLove.png", L"TetoThinking.png", L"MuseDash.png"};
+inline constexpr Labels modes{{L"Без эффекта", L"Лепестки", L"Снег", L"Волны", L"Сияние", L"Музыка", L"Ленты"},
+    {L"None", L"Petals", L"Snow", L"Waves", L"Aurora", L"Music", L"Ribbons"}};
+inline constexpr Labels pages{{L"Моя студия", L"Живые обои",        L"Виджеты",  L"Док и остров",
+                          L"Музыка",     L"Вход и перезапуск", L"Настройки"},
+    {L"My studio", L"Live wallpapers", L"Widgets", L"Dock & island", L"Music", L"Login & restart", L"Settings"}};
 
 // Neutral Graphite studio ramp (zero purple/plum tint, adapted from unslop tokens).
 constexpr U bgSidebar = 0xff0f0f10;
@@ -140,9 +155,9 @@ inline bool isWin10() {
     const auto &v = winVersion();
     return v.major == 10 && v.build < 22000;
 }
-inline void applyDarkFrame(HWND h, bool rounded = true) {
+inline void applyDarkFrame(HWND h, bool rounded = true, bool light=false) {
     if (!h) return;
-    DWORD dark = 1;
+    DWORD dark = light?0:1;
     // DWMWA_USE_IMMERSIVE_DARK_MODE: 20 on Win10 2004+ / Win11; 19 on Win10 1903/1909.
     if (FAILED(DwmSetWindowAttribute(h, 20, &dark, sizeof(dark)))) {
         DwmSetWindowAttribute(h, 19, &dark, sizeof(dark));
@@ -275,7 +290,7 @@ wstring hourStr(SYSTEMTIME t) {
 }
 wstring dateStr(SYSTEMTIME t, const wchar_t *pattern = L"ddd, d MMMM") {
     wchar_t b[128]{};
-    GetDateFormatEx(L"ru-RU", 0, &t, pattern, b, 128, nullptr);
+    GetDateFormatEx(tr(L"ru-RU",L"en-US"), 0, &t, pattern, b, 128, nullptr);
     return b;
 }
 SYSTEMTIME today() {
@@ -349,11 +364,13 @@ struct Pref {
     int lyrics = 1, osd = 1;
     int dockTop = 1;
     int focusAutoPause = 1, focusIdleMin = 5;
-    int updateCheck = 1;
+    int updateCheck = 1, light=0, language=0;
     int px[NWIN]{}, py[NWIN]{}, size[NWIN]{};
-    wstring city, custom, skipVersion;
+    wstring city, custom, applied, skipVersion, display;
     vector<wstring> pins, tasks;
-    int done = 0;
+    int done = 0, daily = 0, taskDay = 0;
+    int resolveScene = 0;
+    int magnet = 1, floating = 0, appMix = 1, overlays = 1;
     Pref() {
         for (int i = 0; i < NWIN; i++) {
             px[i] = py[i] = -1;
@@ -361,6 +378,8 @@ struct Pref {
         }
     }
 } p;
+#include "WallpaperLibrary.hpp"
+#include "Displays.hpp"
 
 wstring rd(const wstring &k, const wstring &d = L"") {
     wchar_t a[2048];
@@ -392,7 +411,7 @@ void settings(bool save) {
             v = rd(k);
     };
 #define ITEM(x, ...) n(L"" #x, p.x, ##__VA_ARGS__)
-    ITEM(bg, 0, 3);
+    ITEM(bg, 0, CUSTOM_BG);
     ITEM(effect, 0, 6);
     ITEM(mode, 0, 10);
     ITEM(accent, 0, 3);
@@ -424,19 +443,48 @@ void settings(bool save) {
     ITEM(signal, 0, 5);
     ITEM(tape);
     ITEM(done, 0, 1023);
+    ITEM(daily,0,255);
+    ITEM(taskDay,0,99991231);
+    ITEM(magnet);
+    ITEM(floating);
+    ITEM(appMix);
+    ITEM(overlays);
     ITEM(lyrics);
     ITEM(osd);
     ITEM(dockTop);
     ITEM(focusAutoPause);
     ITEM(focusIdleMin, 0, 60);
     ITEM(updateCheck);
+    ITEM(light);
+    ITEM(language);
+    if(!save) english.store(p.language!=0);
 #undef ITEM
+    s(L"display", p.display);
     s(L"city", p.city);
-    s(L"custom", p.custom);
+    if (save) wr(L"custom",wallLib::pathFor(wallLib::desktopSlot()));
+    else p.custom=rd(L"custom");
     s(L"skipVersion", p.skipVersion);
-    constexpr int currentVersion = 23;
-    if (save) wr(L"cfgVer", num(currentVersion));
+    constexpr int currentVersion = 24;
     int cfgVer = save ? currentVersion : ri(L"cfgVer", 20, 0, 100);
+    if (save) {
+        wr(L"cfgVer", num(currentVersion));
+        wr(L"sceneId", sceneKeys[clamp(p.bg,0,CUSTOM_BG)]);
+        wr(L"resolveScene",num(p.resolveScene && p.bg==3 && !p.custom.empty()));
+    } else {
+        const auto key=rd(L"sceneId");
+        p.resolveScene=0;
+        if (!key.empty()) {
+            for(int j=0;j<BG_SLOTS;++j) if(key==sceneKeys[j]) {p.bg=j; break;}
+            if(p.bg==3 && !p.custom.empty()) p.resolveScene=ri(L"resolveScene",0,0,1);
+        } else if (cfgVer<24 && p.bg==3 && !p.custom.empty()) {
+            // Release 2.3 and the early preview had no magnet setting. Later previews
+            // used both meanings for slot 3; resolve ambiguous profiles in Studio only.
+            if (cfgVer<23 || rd(L"magnet").empty()) p.bg=CUSTOM_BG;
+            else p.resolveScene=1;
+        }
+        if (p.bg == CUSTOM_BG && p.custom.empty()) p.bg = 0;
+        p.applied=p.bg==CUSTOM_BG ? p.custom : L"";
+    }
     // Only the widgets and bars use numeric slots. Background layers have named keys since 2.1.
     for (int i = 0; i < WALL; i++) {
         n(L"x" + num(i), p.px[i], -1, 10000);
@@ -476,14 +524,33 @@ void settings(bool save) {
     if (save) {
         if (!(scheduleSettings && scheduleSettings(ini, batch)) &&
             !WritePrivateProfileSectionW(L"Teto", batch.c_str(), ini.c_str()))
-            notify(L"Не удалось сохранить настройки");
+            notify(tr(L"Не удалось сохранить настройки", L"Could not save settings"));
         batch.clear();
     }
     ac = accents[p.accent];
 }
 
+namespace recovery {
+inline bool safe=false, rescue=false, armed=false;
+inline bool shouldUseSafe(bool requested, int attempts){return requested || attempts>=2;}
+inline wstring path(){return folder+L"\\boot-health.ini";}
+inline void begin(bool requested) {
+    if(testing || folder.empty())return;
+    int count=int(GetPrivateProfileIntW(L"Startup",L"pending",0,path().c_str()));
+    safe=shouldUseSafe(requested,count);
+    if(!safe) armed=WritePrivateProfileStringW(L"Startup",L"pending",num(count+1).c_str(),path().c_str())!=0;
+}
+inline void healthy() {
+    if(testing || folder.empty())return;
+    if(WritePrivateProfileStringW(L"Startup",L"pending",L"0",path().c_str()))armed=false;
+}
+}
+inline bool deskOn(){return p.desk && !recovery::safe;}
+inline bool replaceBar(){return p.hideTaskbar && !recovery::rescue && !recovery::safe;}
+inline bool dockAuto(){return p.autohide && !recovery::rescue;}
+inline bool dockAbove(){return p.dockTop || recovery::rescue;}
 inline bool wallRenderActive() {
-    return p.desk && p.wall && !p.wpePass;
+    return deskOn() && p.wall && !p.wpePass;
 }
 
 inline bool isWallpaperEngineRunning() {
@@ -732,30 +799,39 @@ struct VideoBridge {
 };
 inline VideoBridge videoBridge;
 
-Pic thumb[4], cover;
+Pic thumb[BG_SLOTS], cover, posterDigits;
+Ticks customImageRetry = 0;
 Pic artwork(int i, int lim) {
-    if (i < 3) return fromData(resource(101 + i), lim);
-    if (isVideoFile(p.custom)) return {};
-    Bitmap b(p.custom.c_str(), FALSE);
+    if (i < BUILTIN_BG) return fromData(resource(101 + i), lim);
+    const auto &file=wallLib::pathFor(i);
+    if (file.empty() || isVideoFile(file)) return {};
+    Bitmap b(file.c_str(), FALSE);
     if (b.GetLastStatus() == Ok) return shrink(b, lim);
-    return loadImageWic(p.custom, lim);
+    return loadImageWic(file, lim);
 }
 Bitmap *preview(int i) {
-    if (i < 0 || i > 3) i = 0;
+    if (i < 0 || i >= BG_SLOTS) i = 0;
     if (videoBridge.hasVideo && videoBridge.posterFrame && videoBridge.hasVideo(i)) {
         if (auto *pf = videoBridge.posterFrame(i)) return pf;
     }
-    if (!thumb[i]) thumb[i] = artwork(i, 900);
+    if (!thumb[i]) {
+        // A missing file on the gallery strip must not trigger disk I/O every frame.
+        if (i == CUSTOM_BG && (p.custom.empty() || isVideoFile(p.custom) || now() < customImageRetry))
+            return nullptr;
+        thumb[i] = artwork(i, 1440);
+        if (i == CUSTOM_BG) customImageRetry = thumb[i] ? 0 : now() + 3000;
+    }
     return thumb[i].get();
 }
 Bitmap *livePreview(int i) {
-    if (i < 0 || i > 3) i = 0;
+    if (i < 0 || i >= BG_SLOTS) i = 0;
     if (videoBridge.hasVideo && videoBridge.liveFrame && videoBridge.hasVideo(i)) {
         if (auto *lf = videoBridge.liveFrame(i)) return lf;
     }
     return preview(i);
 }
 void purge() {
+    posterDigits.reset();
     for (auto &a : thumb)
         a.reset();
 }
@@ -774,10 +850,14 @@ struct Surface {
     int w = 0, h = 0;
     BYTE *data = nullptr;
     Pic bitmap;
+    vector<RECT> particleRects;
+    bool sparseValid=false;
     Surface() = default;
     Surface(int W, int H) { reset(W, H); }
     void reset(int W = 0, int H = 0) {
         if (w == W && h == H && dc) return;
+        sparseValid=false;
+        particleRects.clear();
         bitmap.reset();
         if (dc) {
             SelectObject(dc, old);
@@ -879,7 +959,25 @@ struct C {
         g.SetInterpolationMode(InterpolationModeBilinear);
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
     }
-    U ca(U col) const { return alpha >= 0.999f ? col : scaleAlpha(col, alpha); }
+    // Only the studio opts into the light palette. Keep artwork, accents and desktop layers intact.
+    bool day=false;
+    U ca(U col) const {
+        if (day && col) {
+            U a=col & 0xff000000, rgb=col & 0xffffff;
+            int r=(col>>16)&255, g=(col>>8)&255, b=col&255;
+            if (rgb==(ink&0xffffff)) col=a|0xf4f4f7;
+            else if (rgb==(panel&0xffffff)) col=a|0xffffff;
+            else if (rgb==(bgSidebar&0xffffff)) col=a|0xfdfdfe;
+            else if (rgb==(muted&0xffffff)) col=a|0x53535f;
+            else if (rgb==(dim&0xffffff)) col=a|0x62626e;
+            else if (max({r,g,b})-min({r,g,b})<=15) {
+                int v=clamp(273-r,24,254);
+                if (r>180) v=clamp(259-r,23,85);
+                col=a | U((v<<16)|(v<<8)|min(255,v+5));
+            }
+        }
+        return alpha >= .999f ? col : scaleAlpha(col,alpha);
+    }
     bool hit(int id, float x, float y, float w, float h) {
         if (!b || id < 0) return false;
         b->hits.push_back({id, x, y, w, h});
@@ -977,7 +1075,7 @@ struct C {
                                   : weight == 2 ? FONT_DISP
                                   : weight == 1 ? FONT_UI_MED
                                                 : FONT_UI;
-        Font f(fontName, sz, FontStyleRegular, UnitPixel);
+        Font f(fontName, sz, weight==3 ? FontStyleBold : FontStyleRegular, UnitPixel);
         SolidBrush br{Color(ca(col))};
         StringFormat sf(StringFormat::GenericTypographic());
         sf.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoFitBlackBox);
@@ -1089,11 +1187,11 @@ struct C {
             borderHv = 0x38ffffff;
             textCol = fg;
         } else if (style == 3) {
-            fill = 0xff261619;
-            fillHv = 0xff331b1f;
+            fill = day ? 0xffffe8ed : 0xff261619;
+            fillHv = day ? 0xffffd6de : 0xff331b1f;
             border = 0x38e5484d;
             borderHv = 0x5ce5484d;
-            textCol = negative;
+            textCol = day ? 0xffae1434 : negative;
         } else if (style == 4) {
             fill = surfRaised;
             fillHv = surfRaisedHi;
@@ -1134,11 +1232,14 @@ struct C {
         hit(id, x - 6, y - 8, 50, 38);
         float hv = hoverT(id);
         float t = motion.toggle(scope, id, on);
-        U offTrack = mix(0xff2c2c30, 0xff36363b, hv);
+        U offTrack = day ? mix(0xff424246,0xff55555b,hv) : mix(0xff2c2c30, 0xff36363b, hv);
         U onTrack = mix(ac, mix(ac, fg, 0.14f), hv);
         U track = mix(offTrack, onTrack, t);
         box(x, y, 38, 22, 11, track, mix(edge, 0, t));
         float thumbX = x + 11.f + t * 16.f;
-        circle(thumbX, y + 11.f, 7.5f, mix(0xffb5b5bc, fg, t));
+        bool light=day;
+        day=false;
+        circle(thumbX, y + 11.f, 7.5f, light ? 0xffffffff : mix(0xffb5b5bc, fg, t));
+        day=light;
     }
 };

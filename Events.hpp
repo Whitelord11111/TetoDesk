@@ -4,11 +4,13 @@
 
 UINT taskbarReady = 0;
 constexpr UINT wmHookWheel = WM_APP + 29;
+constexpr UINT wmResolveScene = WM_APP + 113;
 static void handleTileWheel(int k, int delta, POINT screenPt, bool altDown, bool ctrlDown);
 HCURSOR curArrow = nullptr, curHand = nullptr, curSizeAll = nullptr, curSizeWE = nullptr;
 
 void showStudio(int tab) {
     if (tab >= 0) {
+        if(tab!=page)wallLib::thumbs.clear();
         page = tab;
         if (testing && motion.instant)
             motion.snapPage(page);
@@ -20,19 +22,32 @@ void showStudio(int tab) {
     if (page == 6) {
         linked = startLink();
     }
-    autoStart = startup();
+    if (page == 5 && !testing) { autoStart = loginStart::refresh(); loginStart::measure(); }
     if (IsIconic(mainWnd)) ShowWindow(mainWnd, SW_RESTORE);
     ShowWindow(mainWnd, testing ? SW_SHOWNOACTIVATE : SW_SHOW);
     if (!testing) SetForegroundWindow(mainWnd);
+    if (!testing && p.resolveScene && !recovery::safe) PostMessageW(mainWnd,wmResolveScene,0,0);
     InvalidateRect(mainWnd, nullptr, FALSE);
     nextCheck = 0;
     setTimerRate(16);
 }
 
-void hideStudio() {
-    ShowWindow(mainWnd, SW_HIDE);
+void releaseStudioSurfaces() {
+    wallLib::thumbs.clear();
     mainBuf.reset();
+    studioRaster::release();
     purge();
+    for(int i=0;i<=wallLib::deskSlot;++i) {
+        if(i==wallLib::desktopSlot()) continue;
+        videoMgr.posters[i].reset();
+        videoMgr.posterSrc[i].clear();
+    }
+}
+
+void hideStudio() {
+    commands::visible=false;
+    ShowWindow(mainWnd, SW_HIDE);
+    releaseStudioSurfaces();
     nextCheck = 0;
 }
 
@@ -63,6 +78,31 @@ wstring menuText(const wstring &s) {
     return result;
 }
 
+void closeDockWindow(AppWindow window) {
+    using taskbar::CloseResult;
+    auto result=taskbar::requestClose(window);
+    if(!testing)taskbar::tracker.afterClose();
+    switch(result) {
+    case CloseResult::Posted: break; // WinEvent / rescan decides whether to remove the row.
+    case CloseResult::Dialog: {
+        HWND popup=GetLastActivePopup(window.handle);
+        if (!testing && popup && popup!=window.handle && IsWindowVisible(popup))
+            SetForegroundWindow(popup);
+        desktopNotice(tr(L"Сначала ответьте на запрос приложения.",L"Respond to the app dialog first."));
+        break;
+    }
+    case CloseResult::Stale:
+        desktopNotice(tr(L"Список окон изменился. Выберите окно ещё раз.",L"Window list changed. Select the window again."));
+        break;
+    case CloseResult::Denied:
+        desktopNotice(tr(L"Windows запретила закрытие. Закройте окно в самом приложении.",
+                         L"Windows denied the request. Close the window in the app."));
+        break;
+    default:
+        desktopNotice(tr(L"Не удалось отправить запрос на закрытие.",L"Could not request window closure."));
+    }
+}
+
 void dockCommand(const DockApp &app, DockVerb verb, size_t index = 0) {
     switch (verb) {
     case DockVerb::Open:
@@ -84,10 +124,8 @@ void dockCommand(const DockApp &app, DockVerb verb, size_t index = 0) {
     case DockVerb::Select:
     case DockVerb::Close:
         if (index >= app.windows.size()) return;
-        if (auto &w = app.windows[index]; w.valid()) {
-            if (verb == DockVerb::Select) taskbar::activateWindow(w);
-            else PostMessageW(w.handle, WM_CLOSE, 0, 0);
-        }
+        if (verb==DockVerb::Close) closeDockWindow(app.windows[index]);
+        else if(app.windows[index].valid()) taskbar::activateWindow(app.windows[index]);
         break;
     }
 }
@@ -112,7 +150,7 @@ HMENU buildDockMenu(const vector<DockApp> &apps, bool overflow, vector<DockComma
             commands.push_back({verb, i, window});
             AppendMenuW(parent, MF_STRING | flags, commands.size(), label.c_str());
         };
-        if (overflow || a.windows.empty()) entry(menu, DockVerb::Open, L"Открыть");
+        if (overflow || a.windows.empty()) entry(menu, DockVerb::Open, tr(L"Открыть", L"Open"));
         if (a.windows.size() > 1) {
             for (size_t j = 0; j < a.windows.size(); ++j) {
                 auto &w = a.windows[j];
@@ -121,15 +159,15 @@ HMENU buildDockMenu(const vector<DockApp> &apps, bool overflow, vector<DockComma
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
-        entry(menu, DockVerb::New, L"Новое окно", 0, a.path.empty() ? MF_GRAYED : 0);
-        if (a.pin >= 0) entry(menu, DockVerb::Unpin, L"Открепить из дока");
-        else entry(menu, DockVerb::Pin, L"Закрепить в доке", 0,
+        entry(menu, DockVerb::New, tr(L"Новое окно", L"New window"), 0, a.path.empty() ? MF_GRAYED : 0);
+        if (a.pin >= 0) entry(menu, DockVerb::Unpin, tr(L"Открепить из дока", L"Unpin from dock"));
+        else entry(menu, DockVerb::Pin, tr(L"Закрепить в доке", L"Pin to dock"), 0,
                    a.path.empty() || p.pins.size() >= MAX_PINS ? MF_GRAYED : 0);
-        if (a.windows.size() == 1) entry(menu, DockVerb::Close, L"Закрыть окно");
+        if (a.windows.size() == 1) entry(menu, DockVerb::Close, tr(L"Закрыть окно", L"Close window"));
         if (a.windows.size() > 1) {
             HMENU list = CreatePopupMenu();
             if (!list) continue;
-            if (!AppendMenuW(menu, MF_POPUP, UINT_PTR(list), L"Закрыть окно")) {
+            if (!AppendMenuW(menu, MF_POPUP, UINT_PTR(list), tr(L"Закрыть окно", L"Close window"))) {
                 DestroyMenu(list);
                 continue;
             }
@@ -174,43 +212,45 @@ void trayMenu(int k, int id) {
         AppendMenuW(menu, MF_STRING | (check ? MF_CHECKED : 0), cmd, s.c_str());
     };
     auto sep = [&]() { AppendMenuW(menu, MF_SEPARATOR, 0, nullptr); };
-    entry(A_OPEN, L"Открыть Teto Desk");
-    entry(A_ENABLE, L"Рабочий стол", p.desk != 0);
-    entry(A_PAUSE, paused ? L"Возобновить эффекты" : L"Пауза эффектов");
-    entry(A_ZEN, zenHotkey ? L"Режим дзен (Win+Alt+Z)" : L"Режим дзен", zenMode);
+    entry(A_OPEN, tr(L"Открыть Teto Desk", L"Open TetoDesk"));
+    entry(A_ENABLE,tr(L"Рабочий стол",L"Desktop"),deskOn());
+    entry(A_RECOVER,tr(L"Вернуть док и панель Windows",L"Restore dock and Windows taskbar"));
+    entry(A_SAFE,recovery::safe?tr(L"Вернуть мой стол",L"Restore my desktop"):tr(L"Безопасный режим",L"Safe mode"),recovery::safe);
+    entry(A_PAUSE, paused ? tr(L"Возобновить эффекты", L"Resume effects") : tr(L"Пауза эффектов", L"Pause effects"));
+    entry(A_ZEN, zenHotkey ? tr(L"Режим дзен (Win+Alt+Z)", L"Zen mode (Win+Alt+Z)") : tr(L"Режим дзен", L"Zen mode"), zenMode);
     if (k == DOCK) {
         sep();
-        entry(A_DOCK_TOP, L"Док поверх окон (умное скрытие)", p.dockTop != 0);
-        entry(A_HIDETASKBAR, L"Скрывать панель задач Windows", p.hideTaskbar != 0);
-        entry(A_SHOW_DESKTOP, L"Свернуть все окна");
-        entry(A_ADD, L"Добавить ярлык…");
+        entry(A_DOCK_TOP, tr(L"Док поверх окон (умное скрытие)", L"Keep dock on top (smart hide)"), p.dockTop != 0);
+        entry(A_HIDETASKBAR, tr(L"Скрывать панель задач Windows", L"Hide Windows taskbar"), p.hideTaskbar != 0);
+        entry(A_SHOW_DESKTOP, tr(L"Свернуть все окна", L"Minimize all windows"));
+        entry(A_ADD, tr(L"Добавить ярлык…", L"Add shortcut…"));
     }
     if (k == ISLAND || k == MUSIC) {
         sep();
         if (song.hasTrackMeta && music::ui.ready)
-            entry(A_LIKE, music::ui.index.liked(song) ? L"Убрать из избранного" : L"В избранное");
-        entry(A_OPEN_FAVORITES, L"Открыть favorites.tsv");
-        entry(A_EXPORT_PLAYLIST, L"Экспорт .m3u");
+            entry(A_LIKE, music::ui.index.liked(song) ? tr(L"Убрать из избранного", L"Remove from favorites") : tr(L"В избранное", L"Add to favorites"));
+        entry(A_OPEN_FAVORITES, tr(L"Открыть favorites.tsv", L"Open favorites.tsv"));
+        entry(A_EXPORT_PLAYLIST, tr(L"Экспорт .m3u", L"Export .m3u"));
     }
     if (k == ISLAND) {
         sep();
-        entry(A_LYRICS, L"Живые тексты песен (Lyrics)", p.lyrics != 0);
-        entry(A_OSD, L"Системные уведомления в островке", p.osd != 0);
-        entry(A_OVER, L"Поверх окон", p.top != 0);
+        entry(A_LYRICS, tr(L"Живые тексты песен (Lyrics)", L"Live lyrics"), p.lyrics != 0);
+        entry(A_OSD, tr(L"Системные уведомления в островке", L"System alerts in the island"), p.osd != 0);
+        entry(A_OVER, tr(L"Поверх окон", L"Always on top"), p.top != 0);
     }
     if (k >= 0 && k < COUNT) {
         sep();
-        if (k == CLOCK) entry(A_STYLE, L"Сменить вид часов");
-        if (k == WEATHER) entry(A_CITY, L"Город…");
-        entry(A_WIDGET + k, L"Скрыть виджет");
+        if (k == CLOCK) entry(A_STYLE, tr(L"Сменить вид часов", L"Switch clock style"));
+        if (k == WEATHER) entry(A_CITY, tr(L"Город…", L"Location…"));
+        entry(A_WIDGET + k, tr(L"Скрыть виджет", L"Hide widget"));
     }
     sep();
-    entry(A_TAB + 2, L"Виджеты");
-    entry(A_TAB + 4, L"Музыка");
-    entry(A_TAB + 5, L"Вход и перезапуск");
-    entry(A_TAB + 6, L"Настройки");
+    entry(A_TAB + 2, tr(L"Виджеты", L"Widgets"));
+    entry(A_TAB + 4, tr(L"Музыка", L"Music"));
+    entry(A_TAB + 5, tr(L"Вход и перезапуск", L"Login & restart"));
+    entry(A_TAB + 6, tr(L"Настройки", L"Settings"));
     sep();
-    entry(A_EXIT, L"Выйти из Teto Desk");
+    entry(A_EXIT, tr(L"Выйти из Teto Desk", L"Quit TetoDesk"));
     POINT pt;
     GetCursorPos(&pt);
     modal = true;
@@ -227,14 +267,6 @@ void trayMenu(int k, int id) {
 void track(HWND h) {
     TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, h, 0};
     TrackMouseEvent(&t);
-}
-
-void remember(Tile &t) {
-    if (t.kind == DOCK) return;
-    p.px[t.kind] = clamp((t.x + t.w / 2 - int(area.left)) * 10000 / int(area.right - area.left), 0, 10000);
-    p.py[t.kind] = (t.kind == ISLAND)
-                       ? 0
-                       : clamp((t.y - int(area.top)) * 10000 / int(area.bottom - area.top), 0, 10000);
 }
 
 bool dockShiftDown = false;
@@ -444,7 +476,7 @@ LRESULT CALLBACK tileProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                             dockDragBounds(motion.dockDragFromSlot, dMin, dMax, pinEndSl);
                             bool isPinAction = fromIsRun && pinEndSl >= 0 && dropSlot <= pinEndSl;
                             wstring baseLbl = dockLabel(fromAct);
-                            wstring tip = isPinAction ? (L"Закрепить · " + baseLbl) : baseLbl;
+                            wstring tip = isPinAction ? (tr(L"Закрепить · ", L"Pin · ") + baseLbl) : baseLbl;
                             motion.updateDockReorder(railX, dropSlot, isPinAction, tip);
                         }
                         setTimerRate(16);
@@ -464,8 +496,10 @@ LRESULT CALLBACK tileProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (moved || abs(dx) + abs(dy) > 5) {
                 moved = true;
                 int l = area.left, r = area.right, u = area.top, d = area.bottom;
-                t.x = clamp(int(orig.x) + dx, l, max(l, r - t.w));
-                t.y = (k == ISLAND) ? u : clamp(int(orig.y) + dy, u, max(u, d - t.h));
+                bool snap=k<COUNT && p.magnet && !(GetKeyState(VK_MENU)&0x8000);
+                t.x=clamp(int(orig.x)+dx,l,max(l,r-t.w));
+                t.y=k==ISLAND?islandY(u):clamp(int(orig.y)+dy,u,max(u,d-t.h));
+                if(snap) widgetGrid::apply(t);
                 POINT pos{t.x, t.y};
                 if (HWND parent = GetParent(h)) ScreenToClient(parent, &pos);
                 SetWindowPos(h,
@@ -634,8 +668,11 @@ LRESULT CALLBACK tileProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_MBUTTONUP:
-        if (k == DOCK && !modal && !dragging)
-            if (auto *app = dockApp(b.detect(x, y))) clickDockApp(*app, true);
+        if (k == DOCK && !modal && !dragging) {
+            int id=b.detect(x,y);
+            if(id==A_MIXER)useAction(A_MUTE,DOCK);
+            else if(auto *app=dockApp(id))clickDockApp(*app,true);
+        }
         return 0;
     case WM_RBUTTONUP: {
         int hit = b.detect(x, y);
@@ -688,19 +725,40 @@ LRESULT CALLBACK tileProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, m, wp, lp);
 }
 
-void moveMain(bool center) {
-    dimensions();
-    int w = int(roundf(DW * uiScale)), h = int(roundf(DH * uiScale));
-    RECT rc;
-    GetWindowRect(mainWnd, &rc);
-    int x = center ? (area.left + area.right - w) / 2
-                   : clamp(int(rc.left), int(area.left), max(int(area.left), int(area.right) - w));
-    int y = center ? (area.top + area.bottom - h) / 2
-                   : clamp(int(rc.top), int(area.top), max(int(area.top), int(area.bottom) - h));
-    SetWindowPos(mainWnd, nullptr, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+namespace wheelInput { static void publish(); }
+void moveMain(bool center, const RECT *suggested=nullptr, UINT newDpi=0) {
+    RECT rc{};
+    if(suggested) rc=*suggested;
+    else GetWindowRect(mainWnd,&rc);
+    auto monitor=center?displays::active:displays::info(MonitorFromRect(&rc,MONITOR_DEFAULTTONEAREST));
+    if(!monitor.h) monitor=displays::active;
+    if(newDpi) monitor.scale=newDpi/96.f;
+    uiScale=displays::studioScale(monitor);
+    int w=int(roundf(DW*uiScale)),h=int(roundf(DH*uiScale));
+    auto &work=monitor.work;
+    LONG x=center?(work.left+work.right-w)/2:clamp(rc.left,work.left,max(work.left,work.right-w));
+    LONG y=center?(work.top+work.bottom-h)/2:clamp(rc.top,work.top,max(work.top,work.bottom-h));
+    SetWindowPos(mainWnd,nullptr,x,y,w,h,SWP_NOACTIVATE|SWP_NOZORDER);
 }
 
 LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    static bool tracking = false;
+    if (m==wmResolveScene) {
+        if (!testing && !modal && p.resolveScene && !recovery::safe && IsWindowVisible(h)) {
+            p.resolveScene=0;
+            if (p.bg==3 && !p.custom.empty() &&
+                confirm(tr(L"В прошлой версии у своих обоев и Machine Love был один номер. Вернуть свои обои?\n\n«Нет» оставит Machine Love.",
+                           L"Your own wallpaper and Machine Love shared a slot in an earlier build. Restore your wallpaper?\n\nChoose No to keep Machine Love."))) {
+                choice=CUSTOM_BG;
+                wallLib::apply();
+                motion.snapHero(choice);
+                updateDesk(true);
+                InvalidateRect(h,nullptr,FALSE);
+            }
+            settings(true);
+        }
+        return 0;
+    }
     if (taskbarReady && m == taskbarReady) {
         tray();
         SetTimer(h, 2, 900, nullptr);
@@ -708,13 +766,36 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     }
     float x = GET_X_LPARAM(lp) / uiScale, y = GET_Y_LPARAM(lp) / uiScale;
     auto &b = studioButtons;
+    if(!modal && m==WM_KEYDOWN && wp=='K' && (GetKeyState(VK_CONTROL)&0x8000)){
+        if(!(lp&(1u<<30)))useAction(A_COMMANDS,STUDIO);
+        return 0;
+    }
+    if(commands::visible && !modal && (m==WM_KEYDOWN || m==WM_CHAR || m==WM_MOUSEWHEEL)){
+        if(m==WM_MOUSEWHEEL)commands::moveBy(GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1);
+        else if(m==WM_CHAR){
+            if(wp>=32 && wp<0xffff && commands::query.size()<45){
+                commands::query+=wchar_t(wp);commands::filter();
+            }
+        }else if(wp==VK_ESCAPE)useAction(commands::closeId,STUDIO);
+        else if(wp==VK_BACK && !commands::query.empty()){
+            commands::query.pop_back();commands::filter();
+        }else if(wp==VK_DOWN || wp==VK_UP)commands::moveBy(wp==VK_DOWN?1:-1);
+        else if(wp==VK_RETURN && !commands::items.empty() && !(lp&(1u<<30)))
+            useAction(commands::first+commands::cursor-commands::startRow(),STUDIO);
+        InvalidateRect(h,nullptr,FALSE);
+        return 0;
+    }
     switch (m) {
     case WM_ERASEBKGND:
         return 1;
+    case WM_SIZE:
+        if(wp==SIZE_MINIMIZED) releaseStudioSurfaces();
+        else InvalidateRect(h,nullptr,FALSE);
+        break;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         auto dc = BeginPaint(h, &ps);
-        if (IsWindowVisible(h)) {
+        if (IsWindowVisible(h) && !IsIconic(h)) {
             RECT r{};
             GetClientRect(h, &r);
             mainBuf.reset(r.right, r.bottom);
@@ -731,28 +812,39 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER:
         if (wp == 1) {
-            motion.step(load.cpu, load.mem, load.ours, load.priv, sound.level, now() < toastEnd, paused,
-                        song.playing);
+            motion.step(load.cpu, load.mem, load.ours, load.priv, sound.level, now() < toastEnd, false,
+                        song.playing && !paused); // Keep the globe's clock independent of wallpaper pause.
             tick();
             bool studioVis = IsWindowVisible(h) && !IsIconic(h);
-            bool videoLiveInStudio =
-                studioVis && (page == 0 || page == 1) && videoBridge.hasVideo && videoBridge.hasVideo(choice) &&
-                !paused;
-            if (studioVis && (motion.hasStudioAnimation() || videoLiveInStudio)) {
+            wheelInput::publish();
+            if (studioVis && motion.hasStudioAnimation()) {
                 InvalidateRect(h, nullptr, FALSE);
                 setTimerRate(16);
             }
+        } else if (wp == inputLayout::timer) {
+            inputLayout::check();
         } else if (wp == 2) {
             KillTimer(h, 2);
-            moveMain(false);
+            displays::stale=true;
             updateDesk(true);
+            moveMain(false);
+            InvalidateRect(h,nullptr,FALSE);
         } else if (wp == 4) {
             KillTimer(h, 4);
             if (!testing && p.updateCheck) updater::engine.checkAsync(false);
         }
         return 0;
     case WM_DPICHANGED:
+        if(mainWnd && lp) moveMain(false,reinterpret_cast<const RECT*>(lp),LOWORD(wp));
+        return 0;
     case WM_DISPLAYCHANGE:
+        displays::stale=true;
+        if(showWnd) finishShow();
+        restoreTaskbarWindows();
+        dockBarFill=false;
+        if (systray::ctxMenu.visible) systray::ctxMenu.hide();
+        if (systray::flyout.visible) systray::flyout.hide();
+        if (winPeek.visible) winPeek.hide();
         if (mainWnd) SetTimer(mainWnd, 2, 400, nullptr);
         return 0;
     case WM_SETTINGCHANGE:
@@ -773,7 +865,7 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             locked = false;
             nextCheck = 0;
             if (focusAutoPaused) {
-                if (p.osd) island2::state.showFocus(L"Фокус на паузе");
+                if (p.osd) island2::state.showFocus(tr(L"Фокус на паузе", L"Focus paused"));
                 if (isEnabled(FOCUS)) repaint(FOCUS);
                 if (isEnabled(ISLAND)) repaint(ISLAND);
             }
@@ -785,7 +877,7 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             focusEnd = 0;
             focusAutoPaused = true;
         } else if ((wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) && focusAutoPaused) {
-            if (p.osd) island2::state.showFocus(L"Фокус на паузе");
+            if (p.osd) island2::state.showFocus(tr(L"Фокус на паузе", L"Focus paused"));
         }
         return TRUE;
     case WM_SETCURSOR:
@@ -795,7 +887,11 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_MOUSEMOVE: {
-        track(h);
+        // Arm leave tracking once per entry, independent of the mouse polling rate.
+        if (!tracking) {
+            TRACKMOUSEEVENT t{sizeof(t),TME_LEAVE,h,0};
+            tracking = TrackMouseEvent(&t) != FALSE;
+        }
         int old = b.hot;
         b.hot = b.detect(x, y);
         if (b.down >= 0 && sliderId(b.down)) adjust(b, b.down, x, false);
@@ -806,6 +902,7 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSELEAVE:
+        tracking = false;
         b.hot = -1;
         InvalidateRect(h, nullptr, FALSE);
         setTimerRate(16);
@@ -817,7 +914,7 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         b.down = hit;
-        if (hit == A_LIKE) b.pressedTrack = b.mediaFrame;
+        if (hit == A_LIKE || hit == A_SEEK) b.pressedTrack = b.mediaFrame;
         if (hit >= 0) {
             SetCapture(h);
             InvalidateRect(h, nullptr, FALSE);
@@ -830,7 +927,7 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         int id = b.down;
         b.down = -1;
         ReleaseCapture();
-        if (id == A_LIKE && b.pressedTrack != trackGeneration) return 0;
+        if ((id == A_LIKE || id == A_SEEK) && b.pressedTrack != trackGeneration) return 0;
         if (sliderId(id)) {
             adjust(b, id, x, true);
             InvalidateRect(h, nullptr, FALSE);
@@ -864,8 +961,18 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         hideStudio();
         return 0;
+    case WM_MOUSEWHEEL:
+        if(!modal && page==1 && wallLib::visible) {
+            POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+            ScreenToClient(h,&pt);
+            if(pt.x>=CX*uiScale && pt.y>=350*uiScale)
+                useAction(GET_WHEEL_DELTA_WPARAM(wp)>0?A_LIBRARY_BACK:A_LIBRARY_NEXT,STUDIO);
+        }
+        return 0;
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE)
+        if (page==1 && wallLib::visible && (wp==VK_PRIOR || wp==VK_NEXT || wp==VK_ESCAPE))
+            useAction(wp==VK_ESCAPE?A_LIBRARY:wp==VK_NEXT?A_LIBRARY_NEXT:A_LIBRARY_BACK,STUDIO);
+        else if (wp == VK_ESCAPE)
             hideStudio();
         else if (wp == VK_F11)
             beginShow(1, page != 4);
@@ -885,6 +992,7 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case wmOpen:
+        if(!modal && wp==1 && !recovery::safe)useAction(A_SAFE,STUDIO);
         if (!modal) showStudio();
         return 0;
     case wmTray:
@@ -914,12 +1022,20 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         int k = int(flags & 0xFF);
         bool altDown = (flags & 0x0100) != 0;
         bool ctrlDown = (flags & 0x0200) != 0;
-        if (k >= 0 && k < NWIN && wheel != 0)
+        if ((k == DOCK || k == BARR) && wheel && !closing && !modal && !dragging && !showWnd && !game && !locked)
             handleTileWheel(k, wheel > 0 ? 1 : -1, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, altDown, ctrlDown);
         return 0;
     }
+    case systray::wmTrayCloseResult:
+        if(!testing) {
+            systray::engine.requestScan(true);
+            taskbar::tracker.afterClose();
+            if(!wp) desktopNotice(tr(L"Приложение не удалось закрыть. Выберите «Выход» в его меню.",
+                                      L"Could not close the app. Choose Exit in its own menu."));
+        }
+        return 0;
     case wmDockError:
-        notify(wp ? L"Не удалось сохранить настройки" : L"Не удалось открыть приложение");
+        notify(wp ? tr(L"Не удалось сохранить настройки", L"Could not save settings") : tr(L"Не удалось открыть приложение", L"Could not open application"));
         return 0;
     case wmMusicStore:
         music::completions.drain();
@@ -929,7 +1045,7 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case wmMedia:
         if (wp) {
-            if (IsWindowVisible(mainWnd)) notify(L"Плеер не поддерживает эту команду");
+            if (IsWindowVisible(mainWnd)) notify(tr(L"Плеер не поддерживает эту команду", L"This player does not support this action"));
         } else {
             receiveMedia((Playing *)lp);
             lyrics::engine.requestTrack(song);
@@ -955,23 +1071,10 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         setTimerRate(16);
         return 0;
     case wmVideoReady:
-        if (videoBridge.onVideoReady && videoBridge.onVideoReady(wp, lp)) {
-            int old = choice;
-            choice = 3;
-            p.bg = 3;
-            p.wall = p.desk = 1;
-            p.wpePass = 0;
-            thumb[3].reset();
-            paintedPath.clear();
-            motion.onHeroChange(old, choice);
-            if (videoBridge.onSelect) videoBridge.onSelect(choice);
-            settings(true);
-            updateDesk();
-            InvalidateRect(mainWnd, nullptr, FALSE);
-            setTimerRate(16);
-        } else {
-            InvalidateRect(mainWnd, nullptr, FALSE);
-        }
+        // A conversion may finish after the user has selected another scene.
+        if (videoBridge.onVideoReady) videoBridge.onVideoReady(wp, lp);
+        InvalidateRect(mainWnd, nullptr, FALSE);
+        setTimerRate(16);
         return 0;
     case WM_CLIPBOARDUPDATE:
         if (!testing && island2::state.onClipboardUpdate(!game && !showWnd && !locked)) {
@@ -992,9 +1095,9 @@ LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     }
     case wmLock:
         if (wp)
-            notify(L"Фон экрана блокировки обновлён");
+            notify(tr(L"Фон экрана блокировки обновлён", L"Lock screen updated"));
         else {
-            notify(L"Windows отклонила смену фона — выберите картинку вручную", 7000);
+            notify(tr(L"Windows отклонила смену фона — выберите картинку вручную", L"Windows rejected the change. Choose an image manually."), 7000);
             run(L"ms-settings:lockscreen");
             run(folder);
         }
@@ -1033,6 +1136,7 @@ LRESULT CALLBACK trayFlyoutProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_MOUSEMOVE: {
         track(h);
+        if (systray::ctxMenu.visible) return 0;
         int hit = f.btns.detect(x, y);
         if (hit != f.btns.hot) {
             f.btns.hot = hit;
@@ -1041,6 +1145,7 @@ LRESULT CALLBACK trayFlyoutProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSELEAVE:
+        if (systray::ctxMenu.visible) return 0;
         if (f.btns.hot != -1) {
             f.btns.hot = -1;
             f.paint();
@@ -1146,7 +1251,10 @@ LRESULT CALLBACK trayCtxProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 else if (!testing) systray::closeTrayAppAsync(chosen, false);
                 break;
             case A_TRAY_CTX_KILL:
-                if (!isTeto && !testing) systray::closeTrayAppAsync(chosen, true);
+                if (!isTeto && !testing && !chosen.exePath.empty() &&
+                    confirm(chosen.name+tr(L"\nЗавершить все процессы этого приложения? Несохранённые данные будут потеряны.",
+                                           L"\nEnd all processes of this app? Unsaved changes will be lost.")))
+                    systray::closeTrayAppAsync(chosen, true);
                 break;
             case A_TRAY_CTX_TETO_PAUSE:
                 useAction(A_PAUSE, DOCK);
@@ -1228,17 +1336,12 @@ LRESULT CALLBACK winPeekProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 dockCommand(appCopy, appCopy.pin >= 0 ? DockVerb::Unpin : DockVerb::Pin);
                 pk.app.pin = appCopy.pin >= 0 ? -1 : 0;
                 pk.paint();
-            } else if (id >= A_PEEK_WIN && id < A_PEEK_WIN + int(pk.app.windows.size())) {
+            } else if (id >= A_PEEK_WIN && id < A_PEEK_WIN + min(WinPeekMetrics::MAX_ROWS,int(pk.app.windows.size()))) {
                 auto win = pk.app.windows[id - A_PEEK_WIN];
                 pk.hide();
                 if (win.valid()) taskbar::activateWindow(win);
-            } else if (id >= A_PEEK_CLOSE && id < A_PEEK_CLOSE + int(pk.app.windows.size())) {
-                size_t idx = size_t(id - A_PEEK_CLOSE);
-                auto win = pk.app.windows[idx];
-                if (win.valid()) PostMessageW(win.handle, WM_CLOSE, 0, 0);
-                pk.app.windows.erase(pk.app.windows.begin() + idx);
-                if (pk.app.windows.empty()) pk.hide();
-                else pk.paint();
+            } else if (id >= A_PEEK_CLOSE && id < A_PEEK_CLOSE + min(WinPeekMetrics::MAX_ROWS,int(pk.app.windows.size()))) {
+                closeDockWindow(pk.app.windows[id-A_PEEK_CLOSE]);
             }
         }
         return 0;
@@ -1324,56 +1427,95 @@ LRESULT CALLBACK updatePopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, m, wp, lp);
 }
 
-HHOOK wheelHook = nullptr;
-
-static bool pointInDockBar(POINT pt) {
-    auto &d = tiles[DOCK];
-    if (!d.handle || !d.visible || !IsWindowVisible(d.handle)) return false;
-    RECT rc{};
-    if (!GetWindowRect(d.handle, &rc) || !PtInRect(&rc, pt)) return false;
-    float z = max(0.25f, d.z);
-    float lx = float(pt.x - rc.left) / z;
-    float ly = float(pt.y - rc.top) / z;
-    float lw = float(rc.right - rc.left) / z;
-    float lh = float(rc.bottom - rc.top) / z;
-    bool barMode = dockBarFill && !testing;
-    float rawBar = (sh > area.bottom && sh - area.bottom >= 24) ? float(sh - area.bottom) / z : 38.f;
-    float barH = barMode ? clamp(rawBar, 36.f, 48.f) : 64.f;
-    float capTop = lh - barH - 6.f;
-    if (ly < capTop) return false;
-    if (!barMode) {
-        float cw = max(120.f, motion.rail.width + 24.f);
-        float c0 = lw * 0.5f - cw * 0.5f;
-        if (lx < c0 || lx > c0 + cw) return false;
+// The low-level hook executes on its installing thread. Never wait for GDI, video or
+// audio there. Publish only immutable hit rectangles; an unavailable snapshot fails open.
+namespace wheelInput {
+struct Targets {
+    RECT dock{}, bar{};
+    HWND owner = nullptr, dockWnd = nullptr, barWnd = nullptr;
+    Ticks stamp = 0;
+    int hit(POINT pt) const {
+        return PtInRect(&dock, pt) ? DOCK : PtInRect(&bar, pt) ? BARR : -1;
     }
-    return true;
-}
-
-static LRESULT CALLBACK lowLevelWheelProc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && wp == WM_MOUSEWHEEL && !closing && !modal && !dragging && !showWnd && !game && mainWnd) {
-        const auto *ms = reinterpret_cast<const MSLLHOOKSTRUCT *>(lp);
-        short wheel = short(HIWORD(ms->mouseData));
-        if (wheel != 0) {
-            POINT pt = ms->pt;
-            int targetTile = -1;
-            if (pointInDockBar(pt)) {
-                targetTile = DOCK;
-            } else if (tiles[BARR].handle && tiles[BARR].visible && IsWindowVisible(tiles[BARR].handle)) {
-                RECT rc{};
-                if (GetWindowRect(tiles[BARR].handle, &rc) && PtInRect(&rc, pt)) targetTile = BARR;
-            }
-            if (targetTile >= 0) {
-                WORD flags = WORD(targetTile & 0xFF);
-                if (GetAsyncKeyState(VK_MENU) & 0x8000) flags |= 0x0100;
-                if (GetAsyncKeyState(VK_CONTROL) & 0x8000) flags |= 0x0200;
-                PostMessageW(mainWnd, wmHookWheel, MAKEWPARAM(flags, wheel), MAKELPARAM(pt.x, pt.y));
-                return 1;
+};
+static SRWLOCK lock = SRWLOCK_INIT;
+static Targets published;
+static HANDLE worker = nullptr, quit = nullptr;
+static void publish() {
+    if (!worker) return;
+    Targets t;
+    if (!closing && !modal && !dragging && !showWnd && !game && !locked && deskOn()) {
+        t.owner = mainWnd;
+        t.stamp = now();
+        auto &d = tiles[DOCK];
+        if (d.visible && d.handle && IsWindowVisible(d.handle) && GetWindowRect(d.handle, &t.dock)) {
+            t.dockWnd = d.handle;
+            float z = max(.25f, d.z);
+            bool filled = dockBarFill && !testing;
+            float raw = sh - area.bottom >= 24 ? (sh - area.bottom) / z : 38.f;
+            LONG h = LONG(ceilf(((filled ? clamp(raw,36.f,48.f) : 64.f) + 6.f)*z));
+            t.dock.top = max(t.dock.top,t.dock.bottom-h);
+            if (!filled) {
+                LONG mid = (t.dock.left+t.dock.right)/2;
+                LONG half = LONG(ceilf(max(120.f,motion.rail.width+24.f)*z*.5f));
+                t.dock.left = max(t.dock.left, mid-half);
+                t.dock.right = min(t.dock.right, mid+half);
             }
         }
+        auto &b = tiles[BARR];
+        if (b.visible && b.handle && IsWindowVisible(b.handle) && GetWindowRect(b.handle,&t.bar))
+            t.barWnd = b.handle;
     }
-    return CallNextHookEx(wheelHook, code, wp, lp);
+    AcquireSRWLockExclusive(&lock);
+    published = t;
+    ReleaseSRWLockExclusive(&lock);
 }
-
+static LRESULT CALLBACK hook(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && wp == WM_MOUSEWHEEL && TryAcquireSRWLockShared(&lock)) {
+        Targets t = published;
+        ReleaseSRWLockShared(&lock);
+        const auto &ev = *reinterpret_cast<const MSLLHOOKSTRUCT *>(lp);
+        int k = t.hit(ev.pt);
+        if (t.owner && k >= 0 && now()-t.stamp <= 400 && HIWORD(ev.mouseData) &&
+            WindowFromPoint(ev.pt) == (k == DOCK ? t.dockWnd : t.barWnd)) {
+            WORD flags = WORD(k);
+            if (GetAsyncKeyState(VK_MENU) & 0x8000) flags |= 0x100;
+            if (GetAsyncKeyState(VK_CONTROL) & 0x8000) flags |= 0x200;
+            if (PostMessageW(t.owner,wmHookWheel,MAKEWPARAM(flags,HIWORD(ev.mouseData)),
+                             MAKELPARAM(ev.pt.x,ev.pt.y))) return 1;
+        }
+    }
+    return CallNextHookEx(nullptr,code,wp,lp);
+}
+static DWORD WINAPI run(void *) {
+    MSG msg{};
+    PeekMessageW(&msg,nullptr,0,0,PM_NOREMOVE);
+    HHOOK h = SetWindowsHookExW(WH_MOUSE_LL,hook,inst,0);
+    if (!h) return 1; // local WM_MOUSEWHEEL remains available
+    while (MsgWaitForMultipleObjectsEx(1,&quit,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE)==WAIT_OBJECT_0+1) {
+        while (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
+            if (msg.message==WM_QUIT) { SetEvent(quit); break; }
+            DispatchMessageW(&msg);
+        }
+    }
+    UnhookWindowsHookEx(h);
+    return 0;
+}
+static void start() {
+    if (worker) return;
+    quit=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    if (!quit) return;
+    worker=CreateThread(nullptr,0,run,nullptr,0,nullptr);
+    if (!worker) { CloseHandle(quit); quit=nullptr; }
+}
+static void stop() {
+    if (!worker) return;
+    SetEvent(quit);
+    WaitForSingleObject(worker,INFINITE);
+    CloseHandle(worker); CloseHandle(quit);
+    worker=quit=nullptr;
+}
+}
 static void handleTileWheel(int k, int delta, POINT screenPt, bool altDown, bool ctrlDown) {
     auto &t = tiles[k];
     if (!t.handle || !t.visible) return;
@@ -1389,8 +1531,14 @@ static void handleTileWheel(int k, int delta, POINT screenPt, bool altDown, bool
         }
     }
     if (ctrlDown) {
+        auto previous=widgetGrid::box(t);
         if (k != DOCK) remember(t);
         p.size[k] = clamp(p.size[k] + delta * 5, 70, 150);
+        if(k<COUNT && p.magnet && !altDown) {
+            place(k,t);
+            widgetGrid::apply(t,&previous);
+            remember(t);
+        }
         settings(true);
         if (k == DOCK) {
             layoutDock();
@@ -1431,6 +1579,30 @@ void addClass(const wchar_t *name, WNDPROC procedure, UINT style = 0) {
     RegisterClassExW(&wc);
 }
 
+void startDesktopServices(){
+    static bool started=false;
+    if(started || !mainWnd)return;
+    started=true;
+    if(!testing){
+        lyrics::engine.start();
+        systray::engine.start(mainWnd);
+        wheelInput::start();
+    }
+    if (!taskbar::tracker.start(mainWnd)) {
+        p.hideTaskbar = 0;
+        notify(tr(L"Не удалось запустить отслеживание окон", L"Could not start window tracking"));
+    }
+#ifndef TETO_TEST
+    scheduleSettings = [](const wstring &file, const wstring &data) {
+        return taskbar::tracker.save(file, data);
+    };
+#endif
+#ifndef TETO_TEST
+    music::start(folder);
+#endif
+    mediaKick = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    mediaThread = CreateThread(nullptr, 0, mediaLoop, nullptr, 0, nullptr);
+}
 void startMain() {
     dimensions();
     curArrow = LoadCursorW(nullptr, IDC_ARROW);
@@ -1439,6 +1611,7 @@ void startMain() {
     curSizeWE = LoadCursorW(nullptr, IDC_SIZEWE);
     taskbarReady = RegisterWindowMessageW(L"TaskbarCreated");
     appIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+    addClass(quick::className,quick::proc);
     addClass(mainClass, mainProc);
     addClass(tileClass, tileProc);
     addClass(screenClass, stageProc);
@@ -1452,42 +1625,25 @@ void startMain() {
         CreateWindowExW(WS_EX_APPWINDOW, mainClass, L"Teto Desk", WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU, 0,
                         0, 1, 1, nullptr, nullptr, inst, nullptr);
     moveMain(true);
-    applyDarkFrame(mainWnd, true);
+    applyDarkFrame(mainWnd,true,p.light);
     DragAcceptFiles(mainWnd, TRUE);
     if (!testing) {
         hotkey = RegisterHotKey(mainWnd, 1, MOD_WIN | MOD_ALT | MOD_NOREPEAT, 'T');
         zenHotkey = RegisterHotKey(mainWnd, 3, MOD_WIN | MOD_ALT | MOD_NOREPEAT, 'Z');
         WTSRegisterSessionNotification(mainWnd, NOTIFY_FOR_THIS_SESSION);
         AddClipboardFormatListener(mainWnd);
-        lyrics::engine.start();
-        systray::engine.start(mainWnd);
-        if (!wheelHook) wheelHook = SetWindowsHookExW(WH_MOUSE_LL, lowLevelWheelProc, inst, 0);
         tray();
-        if (p.updateCheck) SetTimer(mainWnd, 4, 7000, nullptr);
+        if (!recovery::safe && p.updateCheck) SetTimer(mainWnd, 4, 7000, nullptr);
     }
-    if (!taskbar::tracker.start(mainWnd)) {
-        p.hideTaskbar = 0;
-        notify(L"Не удалось запустить отслеживание окон");
-    }
-#ifndef TETO_TEST
-    scheduleSettings = [](const wstring &file, const wstring &data) {
-        return taskbar::tracker.save(file, data);
-    };
-#endif
-#ifndef TETO_TEST
-    music::start(folder);
-#endif
-    mediaKick = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    mediaThread = CreateThread(nullptr, 0, mediaLoop, nullptr, 0, nullptr);
+    if(!recovery::safe)startDesktopServices();
     setTimerRate(16);
 }
 
 void cleanup() {
     closing = true;
-    if (wheelHook) {
-        UnhookWindowsHookEx(wheelHook);
-        wheelHook = nullptr;
-    }
+    quick::destroy();
+    if(recovery::armed)recovery::healthy();
+    wheelInput::stop();
     restoreTaskbarWindows();
     deskCorner.destroy();
     winPeek.destroy();
@@ -1498,7 +1654,7 @@ void cleanup() {
     scheduleSettings = nullptr;
     taskbar::tracker.stop();
     stopMedia = true;
-    SetEvent(mediaKick);
+    if(mediaKick)SetEvent(mediaKick);
     music::stop();
     if (mediaThread && WaitForSingleObject(mediaThread, 3000) == WAIT_OBJECT_0) {
         CloseHandle(mediaThread);
@@ -1514,6 +1670,7 @@ void cleanup() {
         lyrics::engine.stop();
     }
     KillTimer(mainWnd, 1);
+    KillTimer(mainWnd,inputLayout::timer);
     freeTiles();
     DestroyWindow(mainWnd);
     mainWnd = nullptr;

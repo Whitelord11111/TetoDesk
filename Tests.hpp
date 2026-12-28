@@ -225,13 +225,14 @@ void dockLogic() {
           "cycle through three windows after Z-order changes");
     vector<DockApp> extra;
     auto wide = makeDockLayout(snap.pins, snap.open, extra, 2560);
-    check(wide.count == 32 && wide.index(A_LIST) == -1 && wide.index(A_OVERFLOW) == 28 &&
-              wide.index(A_TRASH) == 29 && wide.index(A_SYSTRAY) == 30 && wide.index(A_SHOW_DESKTOP) == 31 &&
-              extra.size() == 16 && wide.slots[2].divider && wide.slots[14].divider &&
-              wide.slots[29].divider && wide.slots[30].divider,
-          "32 slots without Settings gear, with Trash, System Tray, Show Desktop and complete overflow");
+    check(wide.count == 32 && wide.index(A_LIST) == -1 && wide.index(A_OVERFLOW) == 26 &&
+              wide.index(A_TRASH) == 27 && wide.index(A_MIXER) == 28 && wide.index(A_NETWORK) == 29 &&
+              wide.index(A_SYSTRAY) == 30 && wide.index(A_SHOW_DESKTOP) == 31 &&
+              extra.size() == 18 && wide.slots[2].divider && wide.slots[14].divider &&
+              wide.slots[27].divider && wide.slots[28].divider,
+          "32 slots without Settings gear, with Trash, Mixer, Network, System Tray, Show Desktop and complete overflow");
     auto small = makeDockLayout(snap.pins, snap.open, extra, 840);
-    check(small.canvas() <= 840 && small.count + int(extra.size()) == 48 && small.index(A_LIST) == -1,
+    check(small.canvas() <= 840 && small.count + int(extra.size()) == 50 && small.index(A_LIST) == -1,
           "narrow-screen overflow without redundant Settings gear");
     auto barWide = makeDockLayout(snap.pins, snap.open, extra, 1920, true);
     check(barWide.canvas() <= 1420 && barWide.index(A_LIST) == -1 && barWide.index(A_TRASH) >= 0 &&
@@ -239,7 +240,7 @@ void dockLogic() {
               barWide.index(A_OVERFLOW) >= 0,
           "full-width bar mode reserves room for left and right tray wings without gear");
 
-    // Verify SIGNAL/04 (FACE) widget has zero music playback controls (A_PREV / A_PLAY / A_NEXT)
+    // The visualizer has no music playback controls (A_PREV / A_PLAY / A_NEXT).
     {
         Surface fs(widths[FACE], heights[FACE]);
         Buttons fb;
@@ -252,7 +253,7 @@ void dockLogic() {
         };
         check(!hasHit(A_PREV) && !hasHit(A_PLAY) && !hasHit(A_NEXT) &&
                   hasHit(A_VISPREV) && hasHit(A_VISNEXT) && hasHit(A_TAPE) && hasHit(A_FULL),
-              "SIGNAL/04 widget omits music playback controls while keeping mode/tape/fullscreen controls");
+              "visualizer widget omits music playback controls while keeping mode/tape/fullscreen controls");
     }
 
     // Verify openAppOrder preserves user-reordered running apps across makeDockLayout
@@ -2024,7 +2025,19 @@ int tests(wstring mode) {
                 winPeek.show(peekSample, sw / 2, sh - 60, RECT{sw / 2 - 20, sh - 48, sw / 2 + 20, sh});
                 systray::TrayItem ctxSample;
                 ctxSample.name = L"Steam";
+                systray::flyout.show(sw - 200, sh - 48);
                 systray::ctxMenu.show(ctxSample, sw - 200, sh - 120, sw - 200, sh - 48);
+                // Simulate flyout repaint while context menu is open (hover/mouseleave/scan refresh)
+                systray::flyout.paint();
+                bool ctxAboveFlyout = false;
+                if (systray::ctxMenu.hwnd && systray::flyout.hwnd) {
+                    for (HWND w = GetWindow(systray::ctxMenu.hwnd, GW_HWNDNEXT); w; w = GetWindow(w, GW_HWNDNEXT)) {
+                        if (w == systray::flyout.hwnd) {
+                            ctxAboveFlyout = true;
+                            break;
+                        }
+                    }
+                }
                 testing = prevTesting;
                 bool affinityClean = true;
                 auto checkNoWda = [&](HWND h) {
@@ -2035,13 +2048,15 @@ int tests(wstring mode) {
                 checkNoWda(mainWnd);
                 checkNoWda(deskCorner.hwnd);
                 checkNoWda(winPeek.hwnd);
+                checkNoWda(systray::flyout.hwnd);
                 checkNoWda(systray::ctxMenu.hwnd);
                 for (int k = 0; k < NWIN; ++k) checkNoWda(tiles[k].handle);
                 check(deskCorner.hwnd != nullptr && winPeek.hwnd != nullptr && systray::ctxMenu.hwnd != nullptr &&
-                          affinityClean,
-                      "all TetoDesk windows have WDA_NONE (NVIDIA Instant Replay safe)");
+                          affinityClean && ctxAboveFlyout,
+                      "all TetoDesk windows have WDA_NONE and TrayCtx stays strictly above TrayFlyout");
                 winPeek.destroy();
                 systray::ctxMenu.destroy();
+                systray::flyout.destroy();
                 deskCorner.destroy();
             }
             useAction(A_ENABLE, STUDIO);
@@ -2066,4 +2081,848 @@ int tests(wstring mode) {
     logTest("total failures=%d", failures);
     fclose(logfp);
     return failures ? 5 : 0;
+}
+
+// No desktop windows, system hooks, network requests or real settings in this suite.
+// No HWND, audio endpoint, profile or live wallpaper is touched here.
+void paintCost() {
+    Pref saved=p; p.detail=60;p.speed=50;p.intensity=55;
+    LARGE_INTEGER hz;QueryPerformanceFrequency(&hz);
+    for(int k:{FX,GLOBE,FACE,MUSIC}) {
+        int W=k==FX?1920:widths[k], H=k==FX?1080:heights[k];
+        Surface s(W,H); Buttons b;
+        auto batch=[&](){
+            LARGE_INTEGER l,r; QueryPerformanceCounter(&l);
+            for(int i=0;i<60;i++){
+                motion.globeSwirlPhase=i/30.f;
+                if(k==FX)particleOverlay(s,1,i/30.f);
+                else if(k==GLOBE)paintGlobeLayer(s,1,b);
+                else { C tile(s.bitmap.get(),1,&b,0,k); widget(tile,k,false); }
+            }
+            GdiFlush();QueryPerformanceCounter(&r);
+            return 1000.*double(r.QuadPart-l.QuadPart)/hz.QuadPart/60.;
+        };
+        batch();double samples[5];
+        for(double &v:samples)v=batch();
+        std::sort(samples,samples+5);
+        logTest("paint %s %dx%d median %.4f ms/frame",k==FX?"FX":k==GLOBE?"GLOBE":k==FACE?"FACE":"MUSIC",W,H,samples[2]);
+    }
+    motion.globeSwirlPhase=0;p=saved;
+}
+// Opt-in diagnostic. Only query NLM/CoreAudio. Never log names or write levels.
+int panelProbe(){
+    struct Report {bool endpoint=false,sessions=false,network=false;} report;
+    HANDLE h=CreateThread(nullptr,0,[](void *ctx)->DWORD{
+        auto &r=*static_cast<Report*>(ctx);
+        if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)))return 1;
+        quick::Data audio,net;
+        quick::readAudio(audio,quick::Job{});
+        quick::readNetwork(net);
+        r.endpoint=audio.audio;r.sessions=audio.sessions;r.network=net.network;
+        CoUninitialize();return 0;
+    },&report,0,nullptr);
+    if(!h)return 1;
+    WaitForSingleObject(h,INFINITE);CloseHandle(h);
+    FILE *f=_wfopen((qa+L"panels.txt").c_str(),L"w");
+    if(!f)return 1;
+    fprintf(f,"Read only. Endpoint %d, session list %d, network status %d\n",report.endpoint,report.sessions,report.network);
+    fclose(f);return !(report.endpoint && report.sessions && report.network);
+}
+
+void desktopQa(){
+    auto old=p;
+    auto oldRail=motion.rail;
+    int oldPage=page;
+    auto oldArea=area;float oldDs=ds;
+    int oldSw=sw,oldSh=sh;
+    sw=1600;sh=900;area={0,0,1600,900};ds=1;
+    p.light=p.language=0;p.lyrics=0;english.store(false);
+    p.appMix=1;p.floating=0;p.overlays=1;
+    motion.instant=true;
+    p.tasks={L"Проверить сборку",L"Сделать перерыв",L"Разобрать почту",L"Настроить док"};
+    p.done=8;p.daily=6;
+    agenda::loadMonth(today());agenda::notes[4]=L"04";agenda::notes[17]=L"17";
+    layoutDock();
+    auto bg=artwork(0,2000);
+    {
+        const int savedMode=p.signal, savedTape=p.tape;
+        p.signal=0; p.tape=1;
+        Surface faceCard(widths[FACE]*2,heights[FACE]*2);
+        Buttons buttons;
+        { C c(faceCard.bitmap.get(),2.f,&buttons,0,FACE); widget(c,FACE,true); }
+        bool tabs=true;
+        for(int i=0;i<6;++i)
+            tabs &= buttons.detect(36.f+i*48.f,21.f)==A_SIGNAL+i;
+        check(tabs && buttons.detect(299,21)==A_SIGNAL+5 && buttons.detect(302,21)==A_FULL,
+              "all six visualizer tabs are reachable and Track stays clear of expand");
+        check(buttons.detect(240,96)==A_TAPE && buttons.detect(274,193)==A_VISPREV &&
+              buttons.detect(308,193)==A_VISNEXT,"visualizer cassette and footer arrows remain reachable");
+        checkPng(faceCard.bitmap.get(),qa+L"Widget-visualizer.png");
+        p.signal=savedMode; p.tape=savedTape;
+    }
+    {
+        Surface frame(916,460);
+        C canvas(frame.bitmap.get(),1,nullptr,ink);
+        canvas.img(bg.get(),0,0,916,460);
+        widgetGrid::Box peers[COUNT]{};
+        int count=0;
+        auto draw=[&](int k,int x,int y,float scale){
+            int w=int(ceilf(widths[k]*scale)),h=int(ceilf(heights[k]*scale));
+            widgetGrid::Box b{x,y,w,h,widgetInset(scale)};
+            POINT q=widgetGrid::solve(b,b,peers,count,RECT{0,0,916,460},1.f,false,true);
+            Surface card(w,h);Buttons btns;
+            {C ctx(card.bitmap.get(),scale,&btns,0,k);paintContents(ctx,k);}
+            canvas.g.DrawImage(card.bitmap.get(),int(q.x),int(q.y),w,h);
+            b.x=q.x;b.y=q.y;
+            peers[count++]=b;
+        };
+        draw(MUSIC,36,30,1.25f);
+        draw(WORLD,39,233,1.25f);
+        draw(GLOBE,448,33,1.25f);
+        draw(CLOCK,654,32,1.25f);
+        draw(SYSTEMINFO,448,242,1.25f);
+        check(peers[0].x==peers[1].x && peers[0].y+peers[0].h-2==peers[1].y &&
+              peers[0].x+peers[0].w-2+12==peers[2].x && peers[2].y==peers[3].y &&
+              peers[4].x==peers[2].x,"rendered cards join without gap or one exact gutter");
+        checkPng(frame.bitmap.get(),qa+L"Widget-grid.png");
+    }
+    for(int variant=0;variant<2;variant++){
+        p.floating=variant;
+        Surface s(sw,sh);Buttons b;
+        {
+            C c(s.bitmap.get(),1,&b,ink);
+            c.img(bg.get(),0,0,sw,sh);
+            auto at=[&](int k,float x,float y,float zoom=1.f){
+                auto st=c.g.Save();c.g.TranslateTransform(x,y);c.g.ScaleTransform(zoom,zoom);
+                paintContents(c,k,k!=CALENDAR && k!=NOTES);
+                c.g.Restore(st);
+            };
+            at(ISLAND,(sw-widths[ISLAND])/2.f,islandY(0));
+            at(BARL,26,28);at(BARR,sw-widths[BARR]-26,28);
+            at(GLOBE,26,87);at(MUSIC,26,262);at(WORLD,26,438);
+            at(NOTES,sw-302,87);at(CALENDAR,sw-282,278);at(FACE,sw-362,550);
+            at(DOCK,(sw-dockWidth())/2.f,sh-heights[DOCK]);
+        }
+        checkPng(s.bitmap.get(),qa+(variant?L"Desktop-floating.png":L"Desktop-notch.png"));
+        auto has=[&](int action){return std::any_of(b.hits.begin(),b.hits.end(),[&](const auto &hit){return hit.id==action;});};
+        check(has(A_DELETE_TASK+3) && has(A_REPEAT_TASK) && has(A_DAY+28) && has(A_NEW_DAILY),"task and calendar controls");
+        if(variant==1){
+            // Regression check: floating Island must have zero vertical rim spikes outside rounded top corners
+            bool cornersClean=true;
+            for(bool openState:{false,true}){
+                Surface isSurf(ISLAND_EXP_W,ISLAND_EXP_H);
+                { C c(isSurf.bitmap.get(),1,nullptr,0,ISLAND); island(c,openState?1.f:0.f,float(ISLAND_EXP_W),true); }
+                float curW=openState?float(ISLAND_EXP_W):float(widths[ISLAND]);
+                int lx=int(floorf((float(ISLAND_EXP_W)-curW)*.5f+0.5f));
+                int rx=int(floorf((float(ISLAND_EXP_W)+curW)*.5f-0.5f));
+                auto alphaAt=[&](int px,int py)->unsigned{
+                    return (reinterpret_cast<const uint32_t*>(isSurf.data)[py*ISLAND_EXP_W+px]>>24)&255;
+                };
+                cornersClean &= (alphaAt(lx,1)==0 && alphaAt(rx,1)==0);
+            }
+            check(cornersClean,"floating Island top corners have zero vertical rim spikes");
+        }
+    }
+    for(bool bar:{false,true}){
+        vector<DockApp> extra;
+        motion.installDock(makeDockLayout(pins,openApps,extra,1600,bar));
+        Surface strip(1600,144);Buttons b;
+        {C c(strip.bitmap.get(),1,&b,ink);dock(c,1600,144,true,bar);}
+        auto has=[&](int action){return std::any_of(b.hits.begin(),b.hits.end(),[&](const auto &hit){return hit.id==action;});};
+        check(has(A_MIXER) && has(A_NETWORK) && has(A_SHOW_DESKTOP) && has(bar?A_SYSTRAY_BAR:A_SYSTRAY) && (!bar || has(A_SWITCH_KBD)),
+              "volume, network, layout switcher and tray in dock modes");
+        checkPng(strip.bitmap.get(),qa+(bar?L"Dock-bar.png":L"Dock.png"));
+    }
+    // Render redesigned TetoDesk.Query modal sheet (dark & light) for visual QA verification
+    for(int day=0;day<2;day++){
+        p.light=day;
+        Query sampleQ{};
+        sampleQ.label=tr(L"29 декабря 2026",L"December 29, 2026");
+        sampleQ.note=tr(L"Заметка на дату. Очистите поле для удаления.",L"Note for this date. Clear to remove.");
+        sampleQ.focused=true;
+        Surface qs(Query::W*2,Query::H*2);
+        {
+            C c(qs.bitmap.get(),2,&sampleQ.btns,0,STUDIO);
+            paintQuery(c,sampleQ);
+            c.tx(L"Собрать релиз TetoDesk 2.4",34.f,84.f,396.f,42.f,15.f,fg);
+        }
+        check(sampleQ.btns.detect(280,164)==Query::ID_CANCEL && sampleQ.btns.detect(390,164)==Query::ID_SAVE &&
+              sampleQ.btns.detect(432,32)==Query::ID_CLOSE,"Query dialog interactive buttons");
+        checkPng(qs.bitmap.get(),qa+(day?L"RU-light-Query.png":L"RU-dark-Query.png"));
+    }
+    p.light=0;
+    wchar_t path[MAX_PATH]{};
+    auto n=GetFullPathNameW((qa+L"levels-qa.ini").c_str(),MAX_PATH,path,nullptr);
+    check(n && n<MAX_PATH && mixMemory::save(path,L"C:\\тест\\music.exe",47) &&
+          mixMemory::read(path,L"c:\\ТЕСТ\\MUSIC.EXE")==47 && mixMemory::read(path,L"D:\\music.exe")==-1 &&
+          !mixMemory::save(path,L"D:\\music.exe",101),"volume memory isolates paths and handles mixed case");
+    if(n && n<MAX_PATH)DeleteFileW(path);
+    auto &q=quick::data;
+    q={};q.loaded=q.network=q.audio=q.sessions=true;
+    q.master={L"device",L"",64,false};
+    q.connectivity=NLM_CONNECTIVITY_IPV4_INTERNET;
+    q.names={L"Studio Wi-Fi",L"Ethernet"};
+    quick::group(q,{L"discord",L"Discord",37,true});
+    quick::group(q,{L"discord",L"Discord",55,false,-1,true});
+    check(q.apps.size()==1 && q.apps[0].volume==55 && !q.apps[0].muted,"active app grouped across multiple sessions");
+    q.apps.push_back({L"player",L"Music",74,false,61});
+    q.apps.push_back({L"steam",L"Steam",22,true,22});
+    q.apps.push_back({L"browser",L"Browser",42,false,42});
+    check(quick::percentage(-100)==0 && quick::percentage(198)==50 && quick::percentage(450)==100,"slider limits");
+    p.appMix=0;check(!quick::channel(1) && quick::height()==190,"app controls can be hidden");p.appMix=1;
+    for(int lang=0;lang<2;lang++)for(int day=0;day<2;day++){
+        english.store(lang!=0);p.light=day;p.language=lang;
+        wstring tag=wstring(lang?L"EN-":L"RU-")+(day?L"light-":L"dark-");
+        for(bool net:{false,true}){
+            quick::network=net;
+            Surface s(quick::W*2,quick::height()*2);Buttons b;
+            {C c(s.bitmap.get(),2,&b,0,STUDIO);quick::draw(c);}
+            checkPng(s.bitmap.get(),qa+tag+(net?L"Network.png":L"Mixer.png"));
+            if(!net)check(b.detect(38,97)==quick::mute && b.detect(38,212)==quick::mute+1 &&
+                b.detect(200,224)==quick::slider+1 && b.detect(277,250)==quick::recall+2,"master and app volume, mute and recall targets");
+            else check(b.detect(60,300)==quick::wifi && b.detect(210,300)==quick::settingsBtn,"network panel shortcuts");
+        }
+        commands::visible=true;commands::query=L"вернуть панель";commands::filter();
+        check(!commands::items.empty() && commands::items[0].id==A_RECOVER,"Russian recovery search");
+        commands::query=L"VOLUME";commands::filter();
+        check(!commands::items.empty() && commands::items[0].id==A_MIXER,"English audio search");
+        commands::query=L"";commands::filter();commands::moveBy(1000);
+        check(commands::cursor==int(commands::items.size())-1 && commands::cursor-commands::startRow()<commands::rows,"keyboard navigation to last match");
+        commands::filter();page=0;Surface s(DW,DH);Buttons b;
+        {C c(s.bitmap.get(),1,&b,ink,STUDIO);studioDraw(c);}
+        checkPng(s.bitmap.get(),qa+tag+L"Search.png");
+        check(b.detect(12,30)==commands::closeId && b.detect(448,189)==commands::first,"palette blocks underlying commands");
+        commands::visible=false;
+    }
+    q={};quick::network=false;
+    agenda::loadMonth(today());p=old;page=oldPage;english.store(p.language!=0);motion.rail=oldRail;
+    area=oldArea;sw=oldSw;sh=oldSh;ds=oldDs;
+}
+// No activation, user windows, audio sessions, shell hooks or synthetic keyboard input.
+void closeAndLayoutQa() {
+    using taskbar::CloseResult;
+    auto first=reinterpret_cast<HKL>(uintptr_t(1)), next=reinterpret_cast<HKL>(uintptr_t(2));
+    inputLayout::Pending request{nullptr,0,first,500};
+    check(request.waiting(first,150) && !request.waiting(first,500) && !request.waiting(next,30),
+          "layout check stops on actual change or timeout");
+    WNDCLASSW cls{};
+    cls.hInstance=inst;
+    cls.lpszClassName=L"TetoDesk.QA.Close";
+    cls.lpfnWndProc=[](HWND h,UINT m,WPARAM wp,LPARAM lp)->LRESULT {
+        if(m==WM_CLOSE && GetWindowLongPtrW(h,GWLP_USERDATA)) {
+            SetWindowLongPtrW(h,GWLP_USERDATA,2); // app has a reason to decline
+            return 0;
+        }
+        return DefWindowProcW(h,m,wp,lp);
+    };
+    if(!RegisterClassW(&cls)) {check(false,"register isolated fixture");return;}
+    auto make=[&](){
+        HWND h=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,cls.lpszClassName,L"QA",
+                               WS_OVERLAPPEDWINDOW,0,0,90,90,nullptr,nullptr,inst,nullptr);
+        return AppWindow{h,GetCurrentProcessId(),GetCurrentProcessId(),nullptr,L"QA"};
+    };
+    auto pump=[](HWND h){
+        MSG msg{};
+        while(IsWindow(h) && PeekMessageW(&msg,h,0,0,PM_REMOVE)) DispatchMessageW(&msg);
+    };
+    auto a=make(),b=make();
+    if(a.valid() && b.valid()) {
+        auto stale=a;
+        stale.ownerPid++;
+        check(taskbar::requestClose(stale)==CloseResult::Stale,"reject stale HWND/PID combination");
+        EnableWindow(a.handle,FALSE);
+        check(taskbar::requestClose(a)==CloseResult::Dialog,"disabled owner stays open during modal dialog");
+        EnableWindow(a.handle,TRUE);
+        auto deny=[](HWND,UINT,WPARAM,LPARAM)->BOOL {SetLastError(ERROR_ACCESS_DENIED);return FALSE;};
+        check(taskbar::requestClose(a,deny)==CloseResult::Denied,"Windows refusal reported without retry");
+        DockApp app;
+        app.key=L"qa";
+        app.windows.assign(24,b);
+        app.windows.front()=a;
+        SetWindowLongPtrW(a.handle,GWLP_USERDATA,1);
+        dockCommand(app,DockVerb::Close,0);
+        pump(a.handle);
+        check(a.valid() && GetWindowLongPtrW(a.handle,GWLP_USERDATA)==2,"menu close honors application cancellation");
+        auto &pk=winPeek;
+        pk.visible=true;
+        pk.appKey=app.key;
+        pk.app=app;
+        pk.z=1;
+        pk.btns.down=A_PEEK_CLOSE;
+        pk.btns.hits={{A_PEEK_CLOSE,0,0,24,24}};
+        std::swap(app.windows.front(),app.windows.back());
+        pk.syncIfOpen(app);
+        check(pk.app.windows.front().handle==a.handle,"frozen target while snapshot changes under mouse");
+        SetWindowLongPtrW(a.handle,GWLP_USERDATA,0);
+        winPeekProc(a.handle,WM_LBUTTONUP,0,MAKELPARAM(12,12));
+        bool intact=pk.app.windows.size()==24;
+        pump(a.handle);pump(b.handle);
+        check(intact && !a.valid() && b.valid(),"preview X closes correct window in 24-window group and waits for snapshot");
+        pk.hide();pk.app={};
+        dockCommand(app,DockVerb::Close,0);
+        pump(b.handle);
+        check(!b.valid(),"menu closes second fixture window");
+    } else check(false,"create QA windows");
+    if(a.valid()) DestroyWindow(a.handle);
+    if(b.valid()) DestroyWindow(b.handle);
+    UnregisterClassW(cls.lpszClassName,inst);
+}
+
+void customWallpaperQa() {
+    const auto old = p;
+    const int oldPage = page, oldChoice = choice;
+    const auto file = videoMgr.extractDir() + L"\\Neon Tokyo.png";
+    check(writeData(file, resource(103)), "make isolated image for wallpaper removal");
+    p.bg = 4;
+    importArt(file);
+    check(choice == CUSTOM_BG && p.custom == file && thumb[CUSTOM_BG], "import test image for preview");
+    useAction(A_REMOVE_WALLPAPER,STUDIO); // confirm() declines in a test build
+    check(p.custom == file && choice == CUSTOM_BG && p.bg == 4 && thumb[CUSTOM_BG],
+          "cancel keeps imported wallpaper and original desktop");
+    videoMgr.pendingConvert.valid = true;
+    bool deferred = !removeCustomWallpaper(file);
+    videoMgr.pendingConvert.valid = false;
+    check(deferred && !removeCustomWallpaper(L"previous.gif") && p.custom == file,
+          "queued conversion and changed path block stale removal");
+    toastEnd = 0;
+    motion.snapHero(choice);
+    Surface s(DW,DH);
+    Buttons b;
+    auto draw = [&](int tab) {
+        page = tab;
+        motion.snapPage(tab);
+        C c(s.bitmap.get(),1,&b,ink,STUDIO);
+        studioDraw(c);
+    };
+    auto hasRemove = [&] {
+        return std::any_of(b.hits.begin(),b.hits.end(),[](auto &h){return h.id == A_REMOVE_WALLPAPER;});
+    };
+    for (int lang=0;lang<2;++lang) for (int day=0;day<2;++day) {
+        p.language=lang; english.store(lang!=0); p.light=day;
+        draw(1);
+        check(b.detect(1032,325)==A_SELECT+CUSTOM_BG && b.detect(631,252)==A_REMOVE_WALLPAPER &&
+              b.detect(805,252)==A_APPLY && b.detect(957,252)==A_IMPORT, "custom card, remove, apply and import targets");
+        if (lang==day) checkPng(s.bitmap.get(),qa+(lang?L"EN-light-Custom.png":L"RU-dark-Custom.png"));
+        draw(0);
+        check(b.detect(510,400)==A_REMOVE_WALLPAPER && b.detect(362,400)==A_APPLY, "remove custom from Studio preview");
+    }
+    commands::query=L"удалить свои"; commands::filter();
+    check(commands::items.size()==1 && commands::items[0].id==A_REMOVE_WALLPAPER,"search for imported wallpaper removal");
+    choice = 2;
+    draw(1);
+    check(!hasRemove() && b.detect(1032,325)==A_SELECT+CUSTOM_BG, "built-ins have no remove button, custom card stays reachable");
+    choice = CUSTOM_BG;
+    check(removeCustomWallpaper(file) && p.custom.empty() && choice==4 && p.bg==4 &&
+          !thumb[CUSTOM_BG] && motion.heroFrom==4 && PathFileExistsW(file.c_str()),
+          "remove preview only, keep desktop and image file");
+    draw(1);
+    commands::filter();
+    check(!hasRemove() && b.detect(1032,325)==A_SELECT+5 && commands::items.empty(), "empty slot hides card and command");
+    commands::query.clear(); commands::filter();
+    importArt(file);
+    check(p.custom==file && thumb[CUSTOM_BG] && removeCustomWallpaper(file),"reimport original image after removal");
+
+    const auto movie = videoMgr.resolveSlotPath(1);
+    importArt(movie);
+    p.bg = CUSTOM_BG;
+    motion.snapHero(choice);
+    draw(0);
+    check(b.detect(360,400)==A_REMOVE_WALLPAPER && p.custom==movie && videoMgr.hasVideo(CUSTOM_BG),
+          "active imported video has remove button");
+    videoMgr.sync(true,CUSTOM_BG,false,true,CUSTOM_BG,false,false);
+    auto &desk = videoMgr.desk;
+    bool playing = until(4000,[&]{return desk.frameSeq.load()>0;});
+    check(removeCustomWallpaper(movie) && choice==0 && p.bg==0 && !videoMgr.posters[CUSTOM_BG] &&
+          videoMgr.posterSrc[CUSTOM_BG].empty() && !videoMgr.hasVideo(CUSTOM_BG) && PathFileExistsW(movie.c_str()),
+          "remove active video, release custom caches, keep original MP4");
+    check(playing && desk.stopFlag.load() && desk.close(4000) && !desk.thread && desk.path.empty(),
+          "removing playing wallpaper stops decoder and releases the file");
+    p.custom=videoMgr.extractDir()+L"\\missing-image.png"; choice=CUSTOM_BG;
+    draw(1);
+    check(customImageRetry && b.detect(631,252)==A_REMOVE_WALLPAPER && removeCustomWallpaper(p.custom) &&
+          !customImageRetry,"unavailable image stays removable without reading it every frame");
+    p.custom=L"missing.gif"; p.bg=CUSTOM_BG; choice=3; p.wpePass=1; p.wall=0;
+    check(removeCustomWallpaper(L"missing.gif") && choice==3 && p.bg==0 && p.wpePass && !p.wall,
+          "forget unavailable GIF without changing wallpaper mode or unrelated preview");
+    p=old; english.store(p.language!=0); page=oldPage; choice=oldChoice;
+    motion.snapPage(page); motion.snapHero(choice); toastEnd=0;
+}
+
+void wallpaperLibraryQa() {
+    auto old=p;
+    const auto oldIni=ini;
+    const int oldPage=page,oldChoice=choice;
+    const auto dir=videoMgr.extractDir()+L"\\library-test";
+    CreateDirectoryW(dir.c_str(),nullptr);
+    const auto db=dir+L"\\library.v1.txt";
+    ini=dir+L"\\library-test.ini";
+    DeleteFileW(db.c_str());
+    BYTE bom[]={0xff,0xfe};
+    check(writeData(ini,{bom,2}),"library isolated prefs");
+    const auto movie=videoMgr.resolveSlotPath(4), movieB=videoMgr.resolveSlotPath(3);
+    p=Pref{};p.custom=movie;p.bg=choice=CUSTOM_BG;
+    check(wallLib::open(db) && wallLib::size()==1 && wallLib::selectedOnDesk(),"library migrates old active path");
+    vector<wstring> batchFiles;
+    const wchar_t *names[]={L"Токио",L"Sunset",L"Ночной сигнал",L"Machine Love",L"Teto",L"Rhythm"};
+    for(int i=0;i<16;++i){
+        auto file=dir+L"\\"+names[i%6]+(i<6?wstring():L" "+num(i+1))+L".png";
+        auto pic=fromData(resource(101+i%6),540);
+        if(pic && savePNG(pic.get(),file)) batchFiles.push_back(file);
+    }
+    batchFiles.insert(batchFiles.begin()+min(size_t(3),batchFiles.size()),movieB);
+    auto again=batchFiles.front();
+    CharUpperBuffW(again.data(),DWORD(again.size()));
+    batchFiles.push_back(again);
+    vector<wchar_t> entries;
+    for(auto &file:batchFiles) entries.insert(entries.end(),file.c_str(),file.c_str()+file.size()+1);
+    entries.push_back(0);
+    auto block=GlobalAlloc(GMEM_MOVEABLE|GMEM_ZEROINIT,sizeof(DROPFILES)+entries.size()*sizeof(wchar_t));
+    if(auto *drop=static_cast<DROPFILES*>(GlobalLock(block))) {
+        drop->pFiles=sizeof(DROPFILES); drop->fWide=TRUE;
+        memcpy(drop+1,entries.data(),entries.size()*sizeof(wchar_t));
+        GlobalUnlock(block);
+        page=1;
+        drops(reinterpret_cast<HDROP>(block),STUDIO);
+    } else check(false,"allocate file drop");
+    check(wallLib::size()==18 && wallLib::find(again)==1 &&
+          p.custom==batchFiles[0],"library batch over 12 files, no duplicate on different case");
+    check(!wallLib::selectedOnDesk() && wallLib::desktopSlot()==wallLib::deskSlot &&
+          videoMgr.resolveSlotPath(wallLib::desktopSlot())==movie && !videoMgr.hasVideo(choice),
+          "preview image leaves current desktop video intact");
+    page=1;motion.snapPage(1);motion.snapHero(choice);
+    toastEnd=0;
+    Surface s(DW,DH); Buttons b;
+    auto draw=[&](){C c(s.bitmap.get(),1,&b,ink,STUDIO);studioDraw(c);};
+    auto ready=[&]() {
+        for(int i=0;i<wallLib::perPage && wallLib::first+i<wallLib::size();++i) {
+            bool done=false;
+            if(!wallLib::thumbs.get(i,done) || !done) return false;
+        }
+        return true;
+    };
+    draw();
+    check(until(8000,ready),"library first page thumbnails ready without opening more players");
+    for(int lang=0;lang<2;++lang){
+        english.store(lang!=0);p.light=p.language=lang;
+        draw();
+        check(b.detect(CX+40,441)==A_LIBRARY_ITEM && b.detect(CX+700,641)==A_LIBRARY_ITEM+7 &&
+              b.detect(1070,380)==A_LIBRARY_NEXT && b.detect(710,30)==A_LIBRARY &&
+              b.detect(625,250)==A_REMOVE_WALLPAPER,"library visible hit targets");
+        checkPng(s.bitmap.get(),qa+(lang?L"EN-light-Library.png":L"RU-dark-Library.png"));
+    }
+    useAction(A_LIBRARY_NEXT,STUDIO);draw();
+    useAction(A_LIBRARY_NEXT,STUDIO);draw();
+    check(wallLib::first==16 && until(6000,ready) && b.detect(CX+520,441)!=A_LIBRARY_ITEM+2,
+          "fast page changes discard stale thumbnails, last page only shows two cards");
+    useAction(A_LIBRARY_ITEM+1,STUDIO);
+    check(wallLib::current()==BUILTIN_BG+17,"select last card by reusable action id");
+    stepScene(1);
+    bool wrapped=choice==0;
+    stepScene(-1);
+    check(wrapped && choice==CUSTOM_BG && p.custom==wallLib::files.back(),"library navigation wraps across built-ins");
+    useAction(A_LIBRARY_BACK,STUDIO);useAction(A_LIBRARY_BACK,STUDIO);
+    useAction(A_LIBRARY_ITEM+4,STUDIO);
+    check(p.custom==movieB && videoMgr.resolveSlotPath(choice)==movieB && videoMgr.resolveSlotPath(wallLib::desktopSlot())==movie,
+          "two different user videos resolve independently");
+    videoMgr.sync(true,wallLib::desktopSlot(),false,true,choice,false,false);
+    auto &desk=videoMgr.desk;
+    auto &prev=videoMgr.uiPreview;
+    bool playing=until(6000,[&]{return desk.frameSeq.load() && prev.frameSeq.load();});
+    check(playing && desk.path==movie && prev.path==movieB,"desktop and preview decode distinct library videos");
+    testing=false;settings(true);p=Pref{};settings(false);testing=true;
+    check(wallLib::open(db) && p.custom==movie && p.applied==movie && wallLib::size()==18,
+          "restarting while previewing another file restores the applied scene");
+    browseScene(BUILTIN_BG+4);
+    auto deskHandle=desk.thread;
+    check(removeCustomWallpaper(movieB) && desk.isOpen() && desk.thread==deskHandle && p.custom==movie &&
+          p.bg==CUSTOM_BG && wallLib::size()==17 && wallLib::find(movieB)==-1 && PathFileExistsW(movieB.c_str()),
+          "deleting preview preserves running desktop, other entries and source file");
+    prev.close(INFINITE);desk.close(INFINITE);
+    check(removeCustomWallpaper(movie) && p.bg==0 && choice==0 && wallLib::size()==16 &&
+          wallLib::open(db) && wallLib::find(movie)<0,"active deletion falls back without erasing the other 16 entries");
+    browseScene(BUILTIN_BG+1);
+    wallLib::apply();
+    auto image=p.custom;
+    browseScene(BUILTIN_BG+2);
+    check(wallLib::pathFor(wallLib::desktopSlot())==image && p.custom!=image &&
+          artwork(wallLib::desktopSlot(),256) && artwork(CUSTOM_BG,256),"preview image independent from applied custom image");
+    int start=wallLib::size();
+    for(int i=0;i<5000;++i)wallLib::append(dir+L"\\обои "+num(i)+L".png");
+    check(wallLib::saveAdded(start) && wallLib::open(db) && wallLib::size()==5016 &&
+          wallLib::find(dir+L"\\обои 4999.png")==5015,"library persists 5016 paths beyond INI limits");
+    commands::query=L"ОБОИ 4999";commands::filter();commands::visible=true;
+    bool found=commands::items.size()==1 && commands::items[0].wallpaper==5015;
+    if(found)useAction(commands::first,STUDIO);
+    check(found && wallLib::visible && wallLib::first==5008 && wallLib::current()==BUILTIN_BG+5015,
+          "Ctrl+K Unicode filename search opens last page, even for an unavailable file");
+    commands::query.clear();commands::visible=false;commands::filter();
+    auto previous=wallLib::storeFile;
+    wallLib::storeFile=dir+L"\\not-a-directory\\blocked";
+    int n=wallLib::size();
+    wallLib::append(dir+L"\\extra.jpg");
+    check(!wallLib::saveAdded(n) && wallLib::size()==n && !wallLib::erase(1) &&
+          wallLib::size()==n,"failed library write rolls back add and remove");
+    wallLib::storeFile=previous;
+    wallLib::thumbs.stop();
+    check(!wallLib::thumbs.thread && !wallLib::thumbs.wake,"library worker closes and frees visible thumbnails");
+    check(writeData(db,{bom,2}) && wallLib::open(db) && wallLib::size()==0 && p.custom.empty() && p.bg==0,
+          "empty library takes precedence over a stale INI");
+    page=1;choice=0;english.store(false);p.light=p.language=0;
+    wallLib::visible=true;
+    draw();
+    check(b.detect(CX+410,590)==A_IMPORT && b.detect(710,30)==A_LIBRARY,
+          "empty library has a file picker and a return path to effects");
+    checkPng(s.bitmap.get(),qa+L"RU-dark-Library-empty.png");
+    check(importWallpapers({batchFiles.front()}) && removeCustomWallpaper(batchFiles.front()) &&
+          wallLib::open(db) && !wallLib::size() && PathFileExistsW(batchFiles.front().c_str()),
+          "adding then deleting last record leaves a persistent empty library");
+    wallLib::files.clear();wallLib::index.clear();wallLib::visible=false;wallLib::first=0;wallLib::storeFile.clear();
+    videoMgr.forgetCustom(true,true);thumb[CUSTOM_BG].reset();customImageRetry=0;
+    ini=oldIni;p=old;page=oldPage;choice=oldChoice;english.store(p.language!=0);
+    motion.snapPage(page);motion.snapHero(choice);toastEnd=0;
+}
+
+int offlineTests() {
+    CreateDirectoryW(qa.c_str(),nullptr);
+    logfp=_wfopen((qa+L"offline.txt").c_str(),L"w");
+    if (!logfp) return 1;
+    dimensions();
+    motion.instant=true;
+    paintCost();
+    closeAndLayoutQa();
+    {
+        auto cfg=p; bool savedPause=paused;
+        Surface x(160,160),y(160,160);
+        motion.globeSwirlPhase=1;
+        p.wall=p.effect=1;p.speed=5;p.detail=5;p.intensity=10;paused=false;
+        {C c(x.bitmap.get());widget(c,GLOBE);}
+        p.wall=p.effect=0;p.speed=100;p.detail=100;p.intensity=100;paused=true;
+        {C c(y.bitmap.get());widget(c,GLOBE);}
+        check(memcmp(x.data,y.data,160*160*4)==0,"globe matches pixel for pixel with wallpaper off, paused and changed sliders");
+        motion.globeSwirlPhase=3;
+        {C c(y.bitmap.get());widget(c,GLOBE);}
+        check(memcmp(x.data,y.data,160*160*4)!=0,"globe keeps moving independently");
+        p.effect=1;
+        auto empty=[&](){return std::all_of(x.data,x.data+160*160*4,[](BYTE b){return b==0;});};
+        particleOverlay(x,1,1);
+        check(!particlesEnabled() && empty(),"paused particles clear previous overlay");
+        for(int i=1;i<=6;++i){
+            {C c(x.bitmap.get());ambient(c,i,0,0,160,160,1);}
+            check(empty(),"paused preview has no FX");
+        }
+        paused=false;
+        particleOverlay(x,1,1);
+        check(particlesEnabled() && !empty(),"petals resume");
+        particleOverlay(x,1,7);particleOverlay(y,1,7);
+        check(memcmp(x.data,y.data,160*160*4)==0,"reused particle surface leaves no trails");
+        paused=true;particleOverlay(x,1,7);
+        check(empty(),"pause clears existing particles");
+        paused=false;
+        p.overlays=0;
+        particleOverlay(x,1,1);
+        check(!particlesEnabled() && !paused && empty(),"independent overlay switch clears particles while playback runs");
+        p.overlays=1;p.effect=0;
+        check(!particlesEnabled(),"disabled effect never schedules a draw");
+        p=cfg;paused=savedPause;
+        Pref tmp;tmp.tasks={L"1",L"2",L"3"};tmp.daily=6;tmp.done=7;tmp.taskDay=20261231;
+        check(!agenda::newDay(tmp,20261231) && tmp.done==7 && agenda::newDay(tmp,20270101) && tmp.done==1,"only daily tasks reset");
+        agenda::erase(tmp,1);
+        check(tmp.daily==2 && tmp.done==1 && tmp.tasks[1]==L"3" && agenda::order(tmp)[0]==1,"delete task and realign masks");
+        SYSTEMTIME dt{};dt.wYear=2024;dt.wMonth=2;dt.wDay=29;
+        auto other=agenda::offset(dt,-2);
+        check(agenda::days(dt)==29 && other.wYear==2023 && other.wMonth==12,"leap day and January boundary");
+        wchar_t file[MAX_PATH]{};
+        auto n=GetFullPathNameW((qa+L"date-qa.ini").c_str(),MAX_PATH,file,nullptr);
+        wstring note=L"Тето 04 = 'note' ✓ 🎵";
+        check(n && n<MAX_PATH && agenda::write(file,dt,note) && agenda::read(file,dt)==note &&
+              agenda::read(file,other).empty() && agenda::write(file,dt,L"") && agenda::read(file,dt).empty(),"calendar note save, isolate, delete");
+        if(n && n<MAX_PATH)DeleteFileW(file);
+        check(gridPosition(-975,-1000,0,1.25f,true)==-970 && gridPosition(-975,-1000,0,1.25f,false)==-975 &&
+              gridPosition(103,0,100,1,true)==100,"grid switch, negative origin, DPI and bounds");
+        {
+            using namespace widgetGrid;
+            RECT bounds{-3000,-1800,1000,1200};
+            bool sides=true, scaleOk=true, saved=true;
+            for(float zoom:{.75f,1.f,1.25f,1.33333f,1.5f,2.f}){
+                Box o{-1537,-833,427,291,widgetInset(zoom)};
+                int gap=int(lroundf(12*zoom));
+                for(int g:{0,gap}) for(int kind=0;kind<COUNT;++kind) {
+                    float z=zoom*(kind%2?1.15f:.8f);
+                    Box n{0,0,int(ceilf(widths[kind]*z)),int(ceilf(heights[kind]*z)),widgetInset(z)};
+                    int tx=o.x+o.w-o.pad+g-n.pad,ty=o.y+o.pad-n.pad;
+                    auto match=[&](int x,int y){
+                        n.x=x+1; n.y=y-1;
+                        auto q=solve(n,n,&o,1,bounds,zoom,false);
+                        return q.x==x && q.y==y;
+                    };
+                    sides &= match(tx,ty) && match(o.x+o.pad-g-n.w+n.pad,o.y+o.h-o.pad-n.h+n.pad)
+                          && match(o.x+o.pad-n.pad,o.y+o.h-o.pad+g-n.pad)
+                          && match(o.x+o.w-o.pad-n.w+n.pad,o.y+o.pad-g-n.h+n.pad);
+                    n.x=tx;n.y=ty;
+                    Box larger=n; larger.w+=17; larger.h+=13; larger.pad++; larger.x-=8;
+                    auto q=solve(larger,n,&o,1,bounds,zoom,true);
+                    scaleOk &= q.x+larger.pad==tx+n.pad && q.y+larger.pad==ty+n.pad;
+                }
+            }
+            for(int span:{1366,1440,1920,2560,3440,3840,5120,7680})
+                for(int i=0;i<=span;++i) saved &= layoutPixels(layoutFraction(i,span),span)==i;
+            Box remote{-2512,-1313,320,160,1},card{-2508,227,260,221,1};
+            auto across=solve(card,card,&remote,1,bounds,1.f,false);
+            check(across.x==remote.x,"same edge across a distant row on a negative-coordinate screen");
+            auto oldArea=area;float oldDs=ds;
+            area={-1920,0,0,1080};ds=1.f;
+            Tile &left=tiles[MUSIC], &below=tiles[WORLD];
+            left.kind=MUSIC;below.kind=WORLD;
+            left.visible=below.visible=true;
+            left.x=-1820;left.y=100;left.w=below.w=320;left.h=160;
+            below.x=-1816;below.y=259;below.h=120;
+            bool tidy=tidyVisible()==1 && below.x==left.x && below.y==258;
+            Tile savedTile;place(WORLD,savedTile);
+            check(tidy && savedTile.x==below.x && savedTile.y==below.y && tidyVisible()==0,
+                  "one-shot widget alignment survives placement and a second pass");
+            left.visible=below.visible=false;area=oldArea;ds=oldDs;
+            check(sides,"all four visible edges, flush and spaced, across ten widgets and mixed DPI");
+            check(scaleOk,"resize preserves an existing widget corner contact");
+            check(saved,"widget position round trip on displays through 8K without drift");
+        }
+        check(recovery::shouldUseSafe(true,0)&&recovery::shouldUseSafe(false,2)&&!recovery::shouldUseSafe(false,1),"boot policy");
+        p.desk=p.dock=p.hideTaskbar=p.autohide=1;
+        recovery::safe=true;check(!deskOn()&&!replaceBar(),"safe mode does not own desktop or taskbar");
+        recovery::safe=false;recovery::rescue=true;
+        check(deskOn()&&dockAbove()&&!dockAuto()&&!replaceBar()&&p.autohide&&p.hideTaskbar,"rescue keeps settings");
+        recovery::rescue=false;p=cfg;
+    }
+    wheelInput::Targets zones;
+    zones.dock={-1600,970,-300,1060};
+    zones.bar={-300,35,-20,90};
+    check(zones.hit({-800,1040})==DOCK && zones.hit({-25,60})==BARR &&
+          zones.hit({-1600,960})<0 && zones.hit({-300,1000})<0 && zones.hit({0,0})<0,
+          "wheel hit testing at negative desktop coordinates and edges");
+    {
+        LiveVideo v;
+        v.vidW=v.vidH=4;
+        v.cpuPixels.assign(64,255);
+        v.frameSeq=1;
+        Surface dst(4,4);
+        uint64_t last=0;
+        check(v.presentToSurface(dst,last)&&last==1&&!v.presentToSurface(dst,last),"only present a new frame");
+        auto lastBmp=v.getPreviewBitmap();
+        struct LockCase { CRITICAL_SECTION *cs; HANDLE ready; HANDLE release; };
+        LockCase f{&v.frameLock,CreateEventW(nullptr,TRUE,FALSE,nullptr),CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+        HANDLE holder=CreateThread(nullptr,0,[](void *raw)->DWORD {
+            auto &q=*static_cast<LockCase*>(raw);
+            EnterCriticalSection(q.cs);
+            SetEvent(q.ready);
+            WaitForSingleObject(q.release,2000);
+            LeaveCriticalSection(q.cs);
+            return 0;
+        },&f,0,nullptr);
+        bool held=holder && WaitForSingleObject(f.ready,2000)==WAIT_OBJECT_0;
+        v.frameSeq=2;
+        Ticks t=now();
+        bool skipped=held && !v.presentToSurface(dst,last) && last==1 && lastBmp && v.getPreviewBitmap()==lastBmp;
+        Ticks ms=now()-t;
+        SetEvent(f.release);
+        if(holder){ WaitForSingleObject(holder,INFINITE); CloseHandle(holder); }
+        CloseHandle(f.release); CloseHandle(f.ready);
+        logTest("busy decoder: %llu ms",ms);
+        check(skipped && ms<100 && v.presentToSurface(dst,last) && last==2,"busy decoder does not block; retry succeeds");
+    }
+    {
+        auto oldScreen=displays::active;
+        auto oldArea=area; auto oldDs=ds;
+        int oldW=sw,oldH=sh;
+        displays::Screen left{nullptr,{-1920,-250,0,830},{-1920,-250,0,790},L"left",1.25f,false};
+        displays::Screen right{nullptr,{0,0,2560,1440},{0,0,2560,1400},L"main",1.5f,true};
+        check(displays::pick({left,right},L"left")==0 && displays::pick({right},L"left")==0 &&
+              displays::pick({right,left},L"left")==1 && displays::pick({left,right},L"")==1,
+              "pinned screen, disconnect, reconnect, follow primary");
+        check(displays::studioScale(left)<=1.25f && displays::studioScale(right)==1.5f,"mixed DPI studio sizing");
+        displays::active=left; area=left.work; sw=1920; sh=1080; ds=1.25f;
+        bool inside=true;
+        for(int k=0;k<NWIN;k++) {
+            Tile t; place(k,t);
+            RECT bounds=k>=WALL?left.rect:left.work;
+            inside &= t.x>=bounds.left && t.y>=bounds.top && t.x+t.w<=bounds.right && t.y+t.h<=bounds.bottom;
+        }
+        check(inside,"all tile bounds on left and raised display");
+        displays::active=oldScreen;area=oldArea;ds=oldDs;sw=oldW;sh=oldH;
+    }
+    {
+        auto old=p;
+        wchar_t path[MAX_PATH]{};
+        DWORD size=GetFullPathNameW((qa+L"prefs-preview.ini").c_str(),MAX_PATH,path,nullptr);
+        BYTE bom[]={0xff,0xfe};
+        if(size && size<MAX_PATH && writeData(path,{bom,2})){
+            ini=path;
+            testing=false;
+            p.light=p.language=1;
+            p.display=L"test-monitor";p.overlays=p.magnet=p.appMix=0;p.floating=1;p.tasks={L"QA"};p.daily=1;p.taskDay=20270102;
+            settings(true);
+            p=Pref{};
+            settings(false);
+            testing=true;
+            check(!p.overlays && !p.magnet && !p.appMix && p.floating && p.daily==1 && p.taskDay==20270102,"new preferences persist in isolated profile");
+            check(p.light && p.language && p.display==L"test-monitor" && wstring(pages[0])==L"My studio",
+                  "round trip: light, language, display in QA prefs only");
+            testing=false;
+            auto legacy=[&](bool previewBuild) {
+                WritePrivateProfileStringW(L"Teto",nullptr,nullptr,path);
+                WritePrivateProfileStringW(L"Teto",L"cfgVer",L"23",path);
+                WritePrivateProfileStringW(L"Teto",L"bg",L"3",path);
+                WritePrivateProfileStringW(L"Teto",L"custom",L"C:\\test\\old.png",path);
+                if(previewBuild) WritePrivateProfileStringW(L"Teto",L"magnet",L"1",path);
+                p=Pref{};settings(false);
+            };
+            legacy(false);
+            bool migrated=p.bg==CUSTOM_BG && !p.resolveScene;
+            settings(true);
+            p=Pref{};settings(false);
+            check(migrated && p.bg==CUSTOM_BG && rd(L"sceneId")==L"custom" && rd(L"cfgVer")==L"24",
+                  "legacy custom wallpaper survives migration and restart");
+            bool removed=removeCustomWallpaper(p.custom);
+            settings(true);p=Pref{};settings(false);
+            check(removed && p.bg==0 && p.custom.empty() && !p.resolveScene && rd(L"sceneId")==L"protocol-04",
+                  "removed custom wallpaper stays removed after saving and reopening profile");
+            legacy(true);
+            settings(true);p=Pref{};settings(false);
+            bool pending=p.resolveScene && p.bg==3;
+            p.resolveScene=0;settings(true);
+            p=Pref{};settings(false);
+            check(pending && !p.resolveScene && p.bg==3 && rd(L"sceneId")==L"machine-love" && !p.custom.empty(),
+                  "ambiguous preview keeps Machine Love until explicit choice, prompt only once");
+            testing=true;
+            DeleteFileW(path);
+        }else check(false,"isolated prefs file");
+        p=old;
+        english.store(false);
+    }
+    song=sampleTrack();
+    trackMetadata(song,song.sourceAumid,L"Tetoris",L"Hiiragi Magnetite");
+    song.playing=true;
+    song.duration=143;
+    song.position=58;
+    song.sample=now();
+    for(const auto &file:p.pins) {
+        DockApp item;
+        auto icon=std::make_shared<DockIcon>();
+        icon->img=taskbar::shellImage(file,item.name);
+        item.icon=icon;
+        pins.push_back(item);
+    }
+    load.read();
+    hotkey=zenHotkey=true;
+    desktopQa();
+    for(int lang=0;lang<2;lang++)for(int day=0;day<2;day++){
+        p.language=lang;
+        english.store(lang!=0);
+        p.light=day;
+        for(page=0;page<=6;page++){
+            motion.snapPage(page);
+            Surface s(DW,DH);
+            { C c(s.bitmap.get(),1,&studioButtons,ink,STUDIO); studioDraw(c); }
+            wstring tag=wstring(lang?L"EN-":L"RU-")+(day?L"light-":L"dark-")+num(page);
+            checkPng(s.bitmap.get(),qa+tag+L".png");
+            if(page==2) check(studioButtons.detect(CX+546,98)==A_ALIGN_WIDGETS &&
+                             studioButtons.detect(CX+704,98)==A_SNAP,"align and reset are distinct actions");
+            if(page==0){
+                auto at=[](int x,int y){return studioButtons.detect(float(x),float(y));};
+                check(at(525,634)==A_IMPORT && at(967,464)==A_PLAY && at(113,402)==A_TAB+1 &&
+                      at(891,30)==A_THEME && at(847,30)==A_LANG && at(767,30)==A_SCREEN &&
+                      at(155,641)==A_SELECT+1 && at(326,641)==A_SELECT+2 &&
+                      at(896,639)==A_DOCK && at(1051,639)==A_ISLAND && at(1060,561)==A_ENABLE,
+                      "poster navigation, import, player, language, theme, screen and switches");
+            }
+        }
+    }
+    page=0;
+    customWallpaperQa();
+    wallpaperLibraryQa();
+    mainBuf.reset(48,48);
+    releaseStudioSurfaces();
+    bool inactiveReleased=!mainBuf.bitmap;
+    for(int i=0;i<BUILTIN_BG;++i)
+        if(i!=p.bg)inactiveReleased &= !videoMgr.posters[i] && !thumb[i];
+    check(inactiveReleased && preview((p.bg+1)%BUILTIN_BG),"minimized Studio releases off-screen bitmaps and restores on demand");
+    check(!videoMgr.uiPreview.thread && !videoMgr.desk.thread,"painting four studios does not open a decoder");
+    {
+        LiveVideo v;
+        HANDLE hold=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        v.thread=CreateThread(nullptr,0,[](void *e)->DWORD {
+            WaitForSingleObject(e,1500); return 0;
+        },hold,0,nullptr);
+        v.path=L"synthetic";
+        v.cpuPixels.assign(64,255);
+        v.previewPx.resize(4096); v.uiPreviewData.resize(4096);
+        bool deferred=!v.close() && !v.isOpen() && v.thread && v.cpuPixels.size()==64;
+        SetEvent(hold);
+        bool done=v.close(INFINITE) && !v.thread && !v.cpuPixels.capacity() && !v.previewPx.capacity() && !v.uiPreviewData.capacity();
+        check(deferred && done,"defer cleanup until reader exits, then release");
+        CloseHandle(hold);
+    }
+    {
+        bool ok=true;
+        for(int i:{0,1,2,3,4,5,0}) {
+            wstring wanted=videoMgr.resolveSlotPath(i);
+            Ticks until=now()+4000;
+            auto &v=videoMgr.uiPreview;
+            do {
+                videoMgr.sync(false,0,false,true,i,false,false);
+                if(v.path==wanted && v.isOpen() && v.frameSeq.load())break;
+                Sleep(12);
+            } while(now()<until);
+            ok &= v.isOpen() && v.path==wanted && v.frameSeq.load()>0 && v.getPreviewBitmap() && v.cpuPixels.capacity()==0;
+            HANDLE handle=v.thread;
+            videoMgr.liveFrame((i+1)%BUILTIN_BG);
+            ok &= handle==v.thread && v.path==wanted && !v.stopFlag.load();
+        }
+        check(ok,"decode 0..5,0 and hold current stream during crossfade");
+        auto &v=videoMgr.uiPreview;
+        v.setPaused(true);
+        Sleep(120);
+        auto n=v.frameSeq.load();
+        Sleep(120);
+        bool stopped=n==v.frameSeq.load();
+        v.setPaused(false);
+        for(int j=0;j<90 && v.frameSeq.load()==n;j++)Sleep(12);
+        check(stopped && n<v.frameSeq.load(),"video pause and resume");
+        v.setPaused(true);
+        EnterCriticalSection(&v.frameLock);
+        v.setWantPreview(false);
+        bool released=!v.uiPreviewBmp && !v.uiPreviewData.capacity() && !v.previewPx.capacity();
+        LeaveCriticalSection(&v.frameLock);
+        check(released,"hidden preview returns pixel storage without closing player");
+        v.close(INFINITE);
+    }
+    pins.clear();
+    RECT oldWork{0,0,1920,1040},expanded{0,0,1920,1080},smaller{0,0,1280,720};
+    check(canRestoreWorkArea(oldWork,expanded,expanded) && !canRestoreWorkArea(oldWork,expanded,smaller)
+        && !canRestoreWorkArea(RECT{},expanded,expanded),"restore only matching work area geometry");
+    POINT menu=systray::clampPopupPos(-1300,-740,300,400,RECT{-1280,-720,0,0},8);
+    check(menu.x>=-1272 && menu.y>=-712 && menu.x+300<=-8 && menu.y+400<=-8,"negative monitor popup clamped");
+    check(updater::isNewerVersion(L"v2.4.0",L"2.4.0-preview") &&
+          !updater::isNewerVersion(L"2.3.1",L"2.4.0-preview"),"stable update after preview");
+    check(studioRaster::pack(studioRaster::split(0xa0987301u))==0xa0987301u &&
+          studioRaster::pack(studioRaster::blend(studioRaster::split(0xff0000ff),studioRaster::split(0xffff0000),128))==0xff800080,
+          "premultiplied pixel lanes and half-weights");
+    {
+        p.light=0; english.store(false); motion.snapPage(0);
+        bool inRange=true;
+        for(float scale:{.75f,1.25f,1.5f}){
+            Surface s(int(DW*scale),int(DH*scale));
+            for(int i:{1,2,3,4,5,0}){
+                choice=i;
+                motion.snapHero(i);
+                { C c(s.bitmap.get(),scale,&studioButtons,ink,STUDIO);studioDraw(c); }
+                for(auto &b:studioButtons.hits) inRange &= b.x>=0&&b.y>=0&&b.x+b.w<=DW&&b.y+b.h<=DH;
+                if(scale==1.5f)checkPng(s.bitmap.get(),qa+L"Scene-"+num(i)+L".png");
+            }
+        }
+        check(inRange,"poster controls are inside window across DPI and scenes");
+        studioRaster::release();
+    }
+    // OFFLINE_STUDIO
+    logTest("total failures=%d",failures);
+    fclose(logfp);
+    return failures?5:0;
 }

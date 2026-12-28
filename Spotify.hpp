@@ -255,15 +255,15 @@ struct SyncResult {
 };
 SyncResult sync(const TrackSnapshot &s, bool liked, Config &cfg, Transport request,
                 const std::function<bool()> &valid, const std::function<bool()> &live) {
-    const SyncResult stale{L"Трек сменился · только локально"};
-    if (!source(s.sourceAumid) || !s) return {L"Другой плеер · только локально"};
+    const SyncResult stale{tr(L"Трек сменился · только локально", L"Track changed · local only")};
+    if (!source(s.sourceAumid) || !s) return {tr(L"Другой плеер · только локально", L"Another player · local only")};
     if (!valid()) return stale;
-    if (!authorize(cfg, request)) return {L"Нет доступа к Spotify · только локально"};
+    if (!authorize(cfg, request)) return {tr(L"Нет доступа к Spotify · только локально", L"Spotify unavailable · local only")};
     auto failure = [&](DWORD code) -> SyncResult {
         if (code == 401) cfg.expires = 0;
-        if (code == 429) return {L"Лимит Spotify · только локально"};
-        return {code ? fmt(L"Spotify HTTP %lu · только локально", code)
-                     : L"Spotify недоступен · только локально"};
+        if (code == 429) return {tr(L"Лимит Spotify · только локально", L"Spotify rate limit · local only")};
+        return {code ? fmt(tr(L"Spotify HTTP %lu · только локально", L"Spotify HTTP %lu · local only"), code)
+                     : tr(L"Spotify недоступен · только локально", L"Spotify unavailable · local only")};
     };
     wstring confirmed = s.trackId;
     // GSMTC usually supplies no Spotify ID. Resolve by full metadata, then
@@ -275,7 +275,7 @@ SyncResult sync(const TrackSnapshot &s, bool liked, Config &cfg, Transport reque
         if (!r.ok()) return failure(r.code);
         auto id = match(s, r.body);
         if (id.empty() || (!confirmed.empty() && confirmed != id))
-            return {L"Spotify не подтвердил трек · только локально"};
+            return {tr(L"Spotify не подтвердил трек · только локально", L"Track unconfirmed · local only")};
         confirmed = id;
     }
     if (!valid() || !live() || !valid()) return stale;
@@ -283,6 +283,6 @@ SyncResult sync(const TrackSnapshot &s, bool liked, Config &cfg, Transport reque
                            : L"/v1/me/library?uris=spotify%3Atrack%3A" + confirmed;
     auto r = request(liked ? L"PUT" : L"DELETE", path, cfg.access, {});
     if (!r.ok()) return failure(r.code);
-    return {liked ? L"Сохранено в Spotify" : L"Удалено из Spotify", confirmed};
+    return {liked ? tr(L"Сохранено в Spotify", L"Saved to Spotify") : tr(L"Удалено из Spotify", L"Removed from Spotify"), confirmed};
 }
 } // namespace spotify
