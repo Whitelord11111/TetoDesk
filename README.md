@@ -1,6 +1,10 @@
 # Teto Desk 2.4.0
 
 <p align="center">
+  <strong>Русский</strong> · <a href="README.en.md">English</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/Whitelord11111/TetoDesk/releases/latest">
     <img src="https://img.shields.io/badge/%D0%A1%D0%9A%D0%90%D0%A7%D0%90%D0%A2%D0%AC_TetoDesk.exe-v2.4.0_(Windows_10_%2F_11_x64)-E53953?style=for-the-badge" alt="Скачать Teto Desk (Releases)" height="46" />
   </a>
