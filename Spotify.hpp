@@ -118,7 +118,8 @@ Reply http(const wstring &method, const wstring &path, const wstring &bearer, co
 #else
     if (music::shuttingDown) return {};
     bool refresh = path == L"/api/token";
-    Internet session{WinHttpOpen(L"TetoDesk/2.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    wstring ua = wstring(L"TetoDesk/") + APP_VERSION;
+    Internet session{WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
     if (!session.value || !WinHttpSetTimeouts(session.value, 2500, 3000, 3000, 3500)) return {};
     Internet host{WinHttpConnect(session.value, refresh ? L"accounts.spotify.com" : L"api.spotify.com",
@@ -135,7 +136,7 @@ Reply http(const wstring &method, const wstring &path, const wstring &bearer, co
                                    body.empty() ? nullptr : (void *)body.data(),
                                    DWORD(body.size()), DWORD(body.size()), 0);
     wipe(headers);
-    if (!sent || !WinHttpReceiveResponse(request.value, nullptr)) return {};
+    if (!sent || music::shuttingDown || !WinHttpReceiveResponse(request.value, nullptr)) return {};
     Reply r;
     DWORD bytes = sizeof(r.code);
     if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -265,13 +266,22 @@ SyncResult sync(const TrackSnapshot &s, bool liked, Config &cfg, Transport reque
         return {code ? fmt(tr(L"Spotify HTTP %lu · только локально", L"Spotify HTTP %lu · local only"), code)
                      : tr(L"Spotify недоступен · только локально", L"Spotify unavailable · local only")};
     };
+    bool refreshed = false;
+    auto authorizedRequest = [&](const wstring &method, const wstring &path, bool write = false) {
+        Reply reply = request(method, path, cfg.access, {});
+        if (reply.code != 401 || refreshed || !valid()) return reply;
+        refreshed = true;
+        cfg.expires = 0;
+        if (!authorize(cfg, request) || !valid() || (write && !live()) || !valid()) return reply;
+        return request(method, path, cfg.access, {});
+    };
     wstring confirmed = s.trackId;
     // GSMTC usually supplies no Spotify ID. Resolve by full metadata, then
     // independently re-read the ID immediately before the explicit URI write.
     int checks = confirmed.empty() ? 2 : 1;
     for (int i = 0; i < checks; ++i) {
         if (!valid()) return stale;
-        auto r = request(L"GET", L"/v1/me/player/currently-playing", cfg.access, {});
+        auto r = authorizedRequest(L"GET", L"/v1/me/player/currently-playing");
         if (!r.ok()) return failure(r.code);
         auto id = match(s, r.body);
         if (id.empty() || (!confirmed.empty() && confirmed != id))
@@ -281,7 +291,7 @@ SyncResult sync(const TrackSnapshot &s, bool liked, Config &cfg, Transport reque
     if (!valid() || !live() || !valid()) return stale;
     auto path = cfg.legacy ? L"/v1/me/tracks?ids=" + confirmed
                            : L"/v1/me/library?uris=spotify%3Atrack%3A" + confirmed;
-    auto r = request(liked ? L"PUT" : L"DELETE", path, cfg.access, {});
+    auto r = authorizedRequest(liked ? L"PUT" : L"DELETE", path, true);
     if (!r.ok()) return failure(r.code);
     return {liked ? tr(L"Сохранено в Spotify", L"Saved to Spotify") : tr(L"Удалено из Spotify", L"Removed from Spotify"), confirmed};
 }

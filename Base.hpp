@@ -50,7 +50,8 @@ using Ticks = ULONGLONG;
 constexpr float PI = 3.1415926536f, TAU = 2 * PI;
 // Strict 4px / 8px studio grid: 240 sidebar + 28 pad + 824 content + 28 pad = 1120x720.
 constexpr int DW = 1120, DH = 720, COUNT = 10;
-constexpr const wchar_t *APP_VERSION = L"2.4.0";
+constexpr const wchar_t *APP_VERSION = L"2.4.1";
+#include "Diagnostics.hpp"
 
 enum Kind {
     CLOCK,
@@ -299,7 +300,14 @@ SYSTEMTIME today() {
     return t;
 }
 Ticks now() {
-    return GetTickCount64();
+    static const auto frequency = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    LARGE_INTEGER counter{};
+    QueryPerformanceCounter(&counter);
+    return Ticks(counter.QuadPart * 1000 / frequency);
 }
 wstring utf16(const string &s) {
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
@@ -354,18 +362,43 @@ void notify(const wstring &s, int ms = 3200) {
     if (mainWnd) InvalidateRect(mainWnd, nullptr, FALSE);
 }
 
+constexpr int MUSIC_SCENES = 11;
+
+struct MusicPlacement {
+    int sizePct = 100;    // 15..100
+    int opacityPct = 100; // 0..100
+    int posX = 5000;      // 0..10000
+    int posY = 5000;      // 0..10000
+    bool isDefault() const {
+        return sizePct == 100 && opacityPct == 100 && posX == 5000 && posY == 5000;
+    }
+    bool isFullSize() const { return sizePct >= 100; }
+    void clampValues() {
+        sizePct = clamp(sizePct, 15, 100);
+        opacityPct = clamp(opacityPct, 0, 100);
+        posX = clamp(posX, 0, 10000);
+        posY = clamp(posY, 0, 10000);
+    }
+    bool operator==(const MusicPlacement &o) const {
+        return sizePct == o.sizePct && opacityPct == o.opacityPct && posX == o.posX && posY == o.posY;
+    }
+    bool operator!=(const MusicPlacement &o) const { return !(*this == o); }
+};
+
 struct Pref {
-    int bg = 0, effect = 1, mode = 0, accent = 0, speed = 40, intensity = 58, detail = 56, gain = 70,
+    int bg = 0, effect = 0, mode = 0, accent = 0, speed = 40, intensity = 58, detail = 56, gain = 70,
         opacity = 82;
-    int fps = 60, scale = 100, wall = 1, wpePass = 0, desk = 1, dock = 1, island = 1, bar = 1, pixel = 1, top = 1,
+    int fps = 60, scale = 100, wall = 1, wpePass = 0, desk = 1, dock = 1, island = 1, bar = 1, pixel = 0, top = 1,
         autohide = 0, hideTaskbar = 1, eco = 1, splash = 1, hover = 1, zoom = 1, focus = 25;
     int widgets = (1 << CLOCK) | (1 << MUSIC) | (1 << FACE) | (1 << SYSTEMINFO) | (1 << GLOBE), audio = 1,
         analog = 1, signal = 0, tape = 1;
     int lyrics = 1, osd = 1;
     int dockTop = 1;
+    int panelDiagnostics = 0;
     int focusAutoPause = 1, focusIdleMin = 5;
     int updateCheck = 1, light=0, language=0;
     int px[NWIN]{}, py[NWIN]{}, size[NWIN]{};
+    MusicPlacement musicLayout[MUSIC_SCENES]{};
     wstring city, custom, applied, skipVersion, display;
     vector<wstring> pins, tasks;
     int done = 0, daily = 0, taskDay = 0;
@@ -378,6 +411,123 @@ struct Pref {
         }
     }
 } p;
+
+namespace musicLayout {
+struct RectFloat {
+    float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
+};
+
+// Pure placement geometry for music overlays across GUI, DComp, and ULW paths.
+// s = sizePct / 100, w = W * s, h = H * s,
+// x = L + (W - w) * posX / 10000, y = T + (H - h) * posY / 10000.
+inline RectFloat computeRect(float L, float T, float W, float H, const MusicPlacement &mp) {
+    MusicPlacement c = mp;
+    c.clampValues();
+    float s = c.sizePct * 0.01f;
+    float w = max(1.f, W * s);
+    float h = max(1.f, H * s);
+    float freeW = max(0.f, W - w);
+    float freeH = max(0.f, H - h);
+    return {L + freeW * (c.posX / 10000.f), T + freeH * (c.posY / 10000.f), w, h};
+}
+
+inline RECT toPixelRect(const RectFloat &r) {
+    int x0 = int(lroundf(r.x));
+    int y0 = int(lroundf(r.y));
+    int w = max(1, int(lroundf(r.w)));
+    int h = max(1, int(lroundf(r.h)));
+    return {x0, y0, x0 + w, y0 + h};
+}
+
+// Inverse mapping from top-left (topLeftX, topLeftY) inside (L, T, W, H) back to posX/posY [0..10000].
+// Preserves stored coordinates when sizePct == 100 or remaining span < 1px (never divides by zero).
+inline void posFromTopLeft(float L, float T, float W, float H, float topLeftX, float topLeftY,
+                           int sizePct, int &posX, int &posY) {
+    int clamped = clamp(sizePct, 15, 100);
+    if (clamped >= 100) return;
+    float s = clamped * 0.01f;
+    float freeW = W - W * s;
+    float freeH = H - H * s;
+    if (freeW >= 1.f)
+        posX = clamp(int(lroundf(((topLeftX - L) / freeW) * 10000.f)), 0, 10000);
+    if (freeH >= 1.f)
+        posY = clamp(int(lroundf(((topLeftY - T) / freeH) * 10000.f)), 0, 10000);
+}
+
+inline RectFloat fitAspect(float boxX, float boxY, float boxW, float boxH, float aspectW, float aspectH) {
+    float aw = max(1.f, aspectW), ah = max(1.f, aspectH);
+    float scale = min(boxW / aw, boxH / ah);
+    float rw = max(1.f, aw * scale);
+    float rh = max(1.f, ah * scale);
+    return {boxX + (boxW - rw) * 0.5f, boxY + (boxH - rh) * 0.5f, rw, rh};
+}
+
+// Strict INI integer parsing: empty or malformed text returns fallback; valid integers clamp to [lo, hi].
+inline int parseStrictInt(const wstring &raw, int fallback, int lo, int hi) {
+    size_t start = 0;
+    while (start < raw.size() && (raw[start] == L' ' || raw[start] == L'\t')) ++start;
+    size_t end = raw.size();
+    while (end > start && (raw[end - 1] == L' ' || raw[end - 1] == L'\t' || raw[end - 1] == L'\r' || raw[end - 1] == L'\n')) --end;
+    if (start >= end) return fallback;
+    wstring s = raw.substr(start, end - start);
+    errno = 0;
+    wchar_t *stop = nullptr;
+    long long v = wcstoll(s.c_str(), &stop, 10);
+    if (stop == s.c_str() || *stop != 0) return fallback;
+    if (errno == ERANGE) return v < 0 ? lo : hi;
+    return int(clamp<long long>(v, lo, hi));
+}
+
+inline void writeToBatch(const Pref &cfg, wstring &outBatch) {
+    auto add = [&](const wstring &k, int v) {
+        outBatch += k + L"=" + num(v);
+        outBatch.push_back(0);
+    };
+    for (int i = 0; i < MUSIC_SCENES; ++i) {
+        MusicPlacement mp = cfg.musicLayout[i];
+        mp.clampValues();
+        wstring prefix = L"music" + num(i);
+        add(prefix + L"Size", mp.sizePct);
+        add(prefix + L"Opacity", mp.opacityPct);
+        add(prefix + L"X", mp.posX);
+        add(prefix + L"Y", mp.posY);
+    }
+}
+
+inline void loadFromIni(Pref &cfg, const wstring &iniPath) {
+    auto readKey = [&](const wstring &k, int defVal, int lo, int hi) {
+        wchar_t buf[128]{};
+        DWORD len = GetPrivateProfileStringW(L"Teto", k.c_str(), L"", buf, 128, iniPath.c_str());
+        if (len == 0) return defVal;
+        return parseStrictInt(wstring(buf, len), defVal, lo, hi);
+    };
+    for (int i = 0; i < MUSIC_SCENES; ++i) {
+        MusicPlacement def{};
+        wstring prefix = L"music" + num(i);
+        cfg.musicLayout[i].sizePct = readKey(prefix + L"Size", def.sizePct, 15, 100);
+        cfg.musicLayout[i].opacityPct = readKey(prefix + L"Opacity", def.opacityPct, 0, 100);
+        cfg.musicLayout[i].posX = readKey(prefix + L"X", def.posX, 0, 10000);
+        cfg.musicLayout[i].posY = readKey(prefix + L"Y", def.posY, 0, 10000);
+    }
+}
+
+// Software fallback for premultiplied BGRA single-pass layer opacity (scales all 4 channels equally once).
+inline void scalePremulBgraAlpha(BYTE *data, int w, int h, int stride, float opacity) {
+    if (!data || w <= 0 || h <= 0) return;
+    float a = clamp(opacity, 0.f, 1.f);
+    if (a >= 0.999f) return;
+    if (a <= 0.001f) {
+        for (int y = 0; y < h; ++y) memset(data + size_t(y) * size_t(stride), 0, size_t(w) * 4);
+        return;
+    }
+    uint32_t mul = uint32_t(lroundf(a * 256.f));
+    for (int y = 0; y < h; ++y) {
+        BYTE *row = data + size_t(y) * size_t(stride);
+        for (int x = 0; x < w * 4; ++x)
+            row[x] = BYTE((uint32_t(row[x]) * mul + 128u) >> 8);
+    }
+}
+} // namespace musicLayout
 #include "WallpaperLibrary.hpp"
 #include "Displays.hpp"
 
@@ -395,6 +545,36 @@ void wr(const wstring &k, const wstring &v) {
 int ri(const wstring &k, int d, int lo, int hi) {
     return clamp(int(GetPrivateProfileIntW(L"Teto", k.c_str(), d, ini.c_str())), lo, hi);
 }
+// Keep the old profile intact until Windows has written and flushed the new copy.
+inline bool writeSettingsSection(const wstring &path, const wstring &batch) {
+    static std::mutex writes;
+    std::lock_guard<std::mutex> guard(writes);
+    wstring temp = path + L".pending";
+    bool ready = false;
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        ready = CopyFileW(path.c_str(), temp.c_str(), FALSE) != FALSE;
+    } else {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND) return false;
+        HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            const BYTE bom[]{0xff, 0xfe};
+            DWORD written = 0;
+            ready = WriteFile(file, bom, sizeof(bom), &written, nullptr) && written == sizeof(bom);
+            CloseHandle(file);
+        }
+    }
+    bool saved = false;
+    if (ready && WritePrivateProfileSectionW(L"Teto", batch.c_str(), temp.c_str())) {
+        WritePrivateProfileStringW(nullptr, nullptr, nullptr, temp.c_str());
+        saved = MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        if (saved) WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+    }
+    if (!saved) DeleteFileW(temp.c_str());
+    return saved;
+}
+
 void settings(bool save) {
     if (testing) return;
     batch.clear();
@@ -420,7 +600,7 @@ void settings(bool save) {
     ITEM(detail, 5, 100);
     ITEM(gain, 5, 100);
     ITEM(opacity, 40, 100);
-    ITEM(fps, 15, 60);
+    ITEM(fps, 0, 240);
     ITEM(scale, 75, 125);
     ITEM(wall);
     ITEM(wpePass);
@@ -432,6 +612,7 @@ void settings(bool save) {
     ITEM(top);
     ITEM(autohide);
     ITEM(hideTaskbar);
+    ITEM(panelDiagnostics);
     ITEM(eco);
     ITEM(splash);
     ITEM(hover);
@@ -521,9 +702,13 @@ void settings(bool save) {
         for (int i = 0; i < len; i++)
             s(key + num(i), v[i]);
     }
+    if (save)
+        musicLayout::writeToBatch(p, batch);
+    else
+        musicLayout::loadFromIni(p, ini);
     if (save) {
         if (!(scheduleSettings && scheduleSettings(ini, batch)) &&
-            !WritePrivateProfileSectionW(L"Teto", batch.c_str(), ini.c_str()))
+            !writeSettingsSection(ini, batch))
             notify(tr(L"Не удалось сохранить настройки", L"Could not save settings"));
         batch.clear();
     }
@@ -541,13 +726,21 @@ inline void begin(bool requested) {
     if(!safe) armed=WritePrivateProfileStringW(L"Startup",L"pending",num(count+1).c_str(),path().c_str())!=0;
 }
 inline void healthy() {
+    diagnostics::Scope trace(diagnostics::Phase::StartupHealth);
     if(testing || folder.empty())return;
-    if(WritePrivateProfileStringW(L"Startup",L"pending",L"0",path().c_str()))armed=false;
+    bool saved = WritePrivateProfileStringW(L"Startup", L"pending", L"0", path().c_str()) != FALSE;
+    diagnostics::bootHealth(saved);
+    if (saved) armed = false;
 }
 }
 inline bool deskOn(){return p.desk && !recovery::safe;}
 inline bool replaceBar(){return p.hideTaskbar && !recovery::rescue && !recovery::safe;}
 inline bool dockAuto(){return p.autohide && !recovery::rescue;}
+inline int nextFps(int fps) {
+    if (fps == 0) return 200;
+    if (fps > 120) return 120;
+    return fps >= 120 ? 90 : fps >= 90 ? 60 : fps >= 60 ? 30 : fps >= 30 ? 15 : 0;
+}
 inline bool dockAbove(){return p.dockTop || recovery::rescue;}
 inline bool wallRenderActive() {
     return deskOn() && p.wall && !p.wpePass;
@@ -787,6 +980,7 @@ enum VideoImportResult { VID_FAILED = 0, VID_READY = 1, VID_CONVERTING = 2 };
 struct VideoBridge {
     bool (*hasVideo)(int slot) = nullptr;
     Bitmap *(*liveFrame)(int slot) = nullptr;
+    Bitmap *(*cachedFrame)(int slot) = nullptr;
     Bitmap *(*posterFrame)(int slot) = nullptr;
     bool (*isPlaying)() = nullptr;
     bool (*openCustom)(const wstring &path) = nullptr;
@@ -799,7 +993,9 @@ struct VideoBridge {
 };
 inline VideoBridge videoBridge;
 
-Pic thumb[BG_SLOTS], cover, posterDigits;
+wstring deskThumbPath;
+Ticks deskRetry = 0;
+Pic thumb[BG_SLOTS + 1], cover, posterDigits;
 Ticks customImageRetry = 0;
 Pic artwork(int i, int lim) {
     if (i < BUILTIN_BG) return fromData(resource(101 + i), lim);
@@ -810,21 +1006,30 @@ Pic artwork(int i, int lim) {
     return loadImageWic(file, lim);
 }
 Bitmap *preview(int i) {
-    if (i < 0 || i >= BG_SLOTS) i = 0;
+    if (i < 0 || i > wallLib::deskSlot) i = 0;
     if (videoBridge.hasVideo && videoBridge.posterFrame && videoBridge.hasVideo(i)) {
         if (auto *pf = videoBridge.posterFrame(i)) return pf;
+    }
+    if (i == wallLib::deskSlot) {
+        if (deskThumbPath != wallLib::pathFor(i)) {
+            deskThumbPath = wallLib::pathFor(i);
+            thumb[i].reset();
+            deskRetry = 0;
+        }
+        if (now() < deskRetry || isVideoFile(deskThumbPath)) return nullptr;
     }
     if (!thumb[i]) {
         // A missing file on the gallery strip must not trigger disk I/O every frame.
         if (i == CUSTOM_BG && (p.custom.empty() || isVideoFile(p.custom) || now() < customImageRetry))
             return nullptr;
         thumb[i] = artwork(i, 1440);
+        if (i == wallLib::deskSlot && !thumb[i]) deskRetry = now() + 3000;
         if (i == CUSTOM_BG) customImageRetry = thumb[i] ? 0 : now() + 3000;
     }
     return thumb[i].get();
 }
 Bitmap *livePreview(int i) {
-    if (i < 0 || i >= BG_SLOTS) i = 0;
+    if (i < 0 || i > wallLib::deskSlot) i = 0;
     if (videoBridge.hasVideo && videoBridge.liveFrame && videoBridge.hasVideo(i)) {
         if (auto *lf = videoBridge.liveFrame(i)) return lf;
     }
@@ -842,6 +1047,7 @@ bool savePNG(Bitmap *b, wstring path) {
 
 struct Surface;
 inline bool (*gPresentHook)(int kind, HWND hWnd, int x, int y, const Surface &s) = nullptr;
+inline BYTE gLastPresentAlpha = 255;
 
 struct Surface {
     HDC dc = nullptr;
@@ -883,15 +1089,44 @@ struct Surface {
         old = SelectObject(dc, hb);
         bitmap.reset(new Bitmap(w, h, w * 4, PixelFormat32bppPARGB, data));
     }
-    void present(HWND hWnd, int x, int y, int kind = -1) const {
+    void present(HWND hWnd, int x, int y, int kind = -1, BYTE layerAlpha = 255) const {
+        gLastPresentAlpha = layerAlpha;
         if (gPresentHook && gPresentHook(kind, hWnd, x, y, *this)) return;
         POINT to{x, y}, from{};
         SIZE sz{w, h};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, layerAlpha, AC_SRC_ALPHA};
         UpdateLayeredWindow(hWnd, nullptr, &to, &sz, dc, &from, 0, &blend, ULW_ALPHA);
     }
     ~Surface() { reset(); }
 };
+
+struct MusicEditorState {
+    bool open = false;
+    bool onDesktop = false;
+    int mode = 0;
+    MusicPlacement draft{};
+    MusicPlacement beforeDeskDrag{};
+    bool studioWasVisible = false;
+    wstring startDisplayKey;
+    bool mockupDragging = false;
+    float dragGrabDx = 0.f, dragGrabDy = 0.f;
+    musicLayout::RectFloat lastMockupRect{};
+    Surface scratch;
+    void releaseScratch() { scratch.reset(); }
+};
+inline MusicEditorState musicEditor;
+
+inline MusicPlacement activeMusicPlacement(int modeIdx) {
+    int m = clamp(modeIdx, 0, MUSIC_SCENES - 1);
+    if (musicEditor.open && musicEditor.mode == m) {
+        MusicPlacement c = musicEditor.draft;
+        c.clampValues();
+        return c;
+    }
+    MusicPlacement c = p.musicLayout[m];
+    c.clampValues();
+    return c;
+}
 
 struct Hit {
     int id;
@@ -947,15 +1182,17 @@ struct C {
     float scale;
     int scope;
     float alpha = 1.f;
+    bool opaque = false;
     C(Bitmap *m, float z = 1, Buttons *buttons = nullptr, U clear = 0, int animScope = STUDIO)
-        : g(m), b(buttons), scale(z), scope(animScope) {
+        : g(m), b(buttons), scale(z), scope(animScope), opaque(clear != 0 && (clear >> 24) == 0xff) {
         initFonts();
         if (clear != 1) g.Clear(Color(clear));
         if (b) b->hits.clear();
         g.SetPageUnit(UnitPixel);
         g.ScaleTransform(z, z);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        g.SetTextRenderingHint(std::abs(z - std::round(z)) < .001f
+                                   ? TextRenderingHintAntiAliasGridFit : TextRenderingHintAntiAlias);
         g.SetInterpolationMode(InterpolationModeBilinear);
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
     }
@@ -1082,7 +1319,54 @@ struct C {
         sf.SetTrimming(StringTrimmingEllipsisCharacter);
         sf.SetAlignment((StringAlignment)align);
         sf.SetLineAlignment(StringAlignmentCenter);
+        auto offset = g.GetPixelOffsetMode();
+        auto prevHint = g.GetTextRenderingHint();
+        g.SetPixelOffsetMode(PixelOffsetModeDefault);
+        g.SetTextContrast(day ? 4u : 2u);
+        if (opaque && face != FONT_ICON && std::abs(scale - std::round(scale)) < .001f && alpha >= 0.999f)
+            g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
         g.DrawString(s.c_str(), int(s.size()), &f, RectF(x, y, w, h), &sf, &br);
+        g.SetTextRenderingHint(prevHint);
+        g.SetPixelOffsetMode(offset);
+    }
+    void txWrap(const wstring &s, float x, float y, float w, float h, float sz = 13.f, U col = fg, int weight = 0,
+                const wchar_t *face = nullptr) {
+        if (s.empty() || w < 1 || h < 1) return;
+        const wchar_t *fontName = face          ? face
+                                  : weight == 2 ? FONT_DISP
+                                  : weight == 1 ? FONT_UI_MED
+                                                : FONT_UI;
+        Font f(fontName, sz, weight == 3 ? FontStyleBold : FontStyleRegular, UnitPixel);
+        SolidBrush br{Color(ca(col))};
+        StringFormat sf(StringFormat::GenericTypographic());
+        sf.SetFormatFlags(StringFormatFlagsNoFitBlackBox);
+        sf.SetTrimming(StringTrimmingEllipsisWord);
+        sf.SetAlignment(StringAlignmentNear);
+        sf.SetLineAlignment(StringAlignmentNear);
+        auto offset = g.GetPixelOffsetMode();
+        auto prevHint = g.GetTextRenderingHint();
+        g.SetPixelOffsetMode(PixelOffsetModeDefault);
+        g.SetTextContrast(day ? 4u : 2u);
+        if (opaque && face != FONT_ICON && std::abs(scale - std::round(scale)) < .001f && alpha >= 0.999f)
+            g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+        g.DrawString(s.c_str(), int(s.size()), &f, RectF(x, y, w, h), &sf, &br);
+        g.SetTextRenderingHint(prevHint);
+        g.SetPixelOffsetMode(offset);
+    }
+    float measureWrapH(const wstring &s, float w, float sz = 13.f, int weight = 0, const wchar_t *face = nullptr) {
+        if (s.empty() || w < 1) return sz * 1.35f;
+        initFonts();
+        const wchar_t *fontName = face          ? face
+                                  : weight == 2 ? FONT_DISP
+                                  : weight == 1 ? FONT_UI_MED
+                                                : FONT_UI;
+        Font f(fontName, sz, weight == 3 ? FontStyleBold : FontStyleRegular, UnitPixel);
+        StringFormat sf(StringFormat::GenericTypographic());
+        sf.SetFormatFlags(StringFormatFlagsNoFitBlackBox);
+        sf.SetTrimming(StringTrimmingNone);
+        RectF bounds;
+        g.MeasureString(s.c_str(), int(s.size()), &f, RectF(0, 0, w, 2000.f), &sf, &bounds);
+        return max(sz * 1.35f, bounds.Height);
     }
     void mono(const wstring &s, float x, float y, float w, float h, float sz = 12, U col = muted,
               int align = 0) {
@@ -1140,7 +1424,7 @@ struct C {
         }
         if (fast)
             g.SetInterpolationMode(InterpolationModeBilinear);
-        else if (iw > w * 1.5f)
+        else if (iw > w * 1.15f || iw < w * 0.95f || ih > h * 1.15f || ih < h * 0.95f)
             g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
         float finalA = clamp(opacity * alpha, 0.f, 1.f);
         if (finalA < 0.996f) {
@@ -1175,8 +1459,8 @@ struct C {
         float rad = 8.f;
         U fill = surfRaised, fillHv = surfRaisedHi, border = edge, borderHv = edgeHi, textCol = fg;
         if (style == 1) {
-            fill = fg;
-            fillHv = 0xffffffff;
+            fill = day ? 0xff1a1b20 : fg;
+            fillHv = day ? 0xff454955 : 0xffffffff;
             border = 0;
             borderHv = 0;
             textCol = ink;
@@ -1205,7 +1489,10 @@ struct C {
             fade(x, y, w, h, rad, mix(0xff28282b, 0xff2f2f33, hv), mix(0xff1e1e21, 0xff252528, hv), true);
             box(x, y, w, h, rad, 0, curBorder);
         } else {
+            bool beforeDay = day;
+            if (style == 1) day = false;
             box(x, y, w, h, rad, curFill, curBorder);
+            day = beforeDay;
         }
         if (style == 0 || style == 2 || style == 4) hairlineTop(x, y, w, rad, style == 4 ? specular : 0x16ffffff);
         if (style == 4 && !ico) {

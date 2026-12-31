@@ -49,7 +49,7 @@ void flake(C &c, float x, float y, float r, float a, U col, float lw) {
     }
 }
 
-void visual(C &c, int mode, float X, float Y, float w, float h, float t, bool demo = false) {
+void visual(C &c, int mode, float X, float Y, float w, float h, float t, bool demo = false, bool overlay = false) {
     auto st = c.g.Save();
     c.g.SetClip(RectF(X, Y, w, h), CombineModeIntersect);
     c.g.TranslateTransform(X + w * .5f, Y + h * .5f);
@@ -135,6 +135,7 @@ void visual(C &c, int mode, float X, float Y, float w, float h, float t, bool de
         }
 
         std::sort(dots, dots + nd, [](const Dot3D &a, const Dot3D &b) { return a.depth < b.depth; });
+        SolidBrush dotBrush{Color(0)};
         for (int i = 0; i < nd; ++i) {
             const auto &d = dots[i];
             if (d.isCore) {
@@ -143,8 +144,8 @@ void visual(C &c, int mode, float X, float Y, float w, float h, float t, bool de
                 c.circle(0, 0, max(4.5f, r * (0.11f + 0.045f * e)), mix(ac, 0xffff9678, 0.45f),
                          op(fg, 130), 1.2f * z);
             } else {
-                SolidBrush br(Color(c.ca(d.col)));
-                c.g.FillEllipse(&br, d.sx - d.rad, d.sy - d.rad * 0.86f, d.rad * 2.f, d.rad * 1.72f);
+                dotBrush.SetColor(Color(c.ca(d.col)));
+                c.g.FillEllipse(&dotBrush, d.sx - d.rad, d.sy - d.rad * 0.86f, d.rad * 2.f, d.rad * 1.72f);
             }
         }
         break;
@@ -193,9 +194,12 @@ void visual(C &c, int mode, float X, float Y, float w, float h, float t, bool de
 
         c.g.RotateTransform(-16.f + sinf(t * .25f) * 3.f);
         float b = r * (0.92f + e * 0.10f);
+        // Keep the outside ring, including its stroke, inside narrow scene bounds.
+        b = min(b, w * .475f / 2.06f);
         halo(c, -b * 0.25f, -b * 0.22f, b * 1.55f, mix(ac, 0xffd9a078, 0.55f), 78);
 
         auto drawRings = [&](bool front) {
+            Pen pen(Color(0), max(1.f, b * 0.028f));
             for (int i = 0; i < 28; i++) {
                 if (i == 16 || i == 17) continue; // Cassini division
                 float k = i / 27.f;
@@ -203,7 +207,7 @@ void visual(C &c, int mode, float X, float Y, float w, float h, float t, bool de
                 float density = 0.55f + 0.45f * sinf(k * 19.f) * sinf(k * 19.f);
                 U ringCol = mix(0xffeadbc4, mix(0xffb58d72, ac, 0.22f), k);
                 int a = int((front ? 145.f : 95.f) * density);
-                Pen pen(Color(c.ca(op(ringCol, a))), max(1.f, b * 0.028f));
+                pen.SetColor(Color(c.ca(op(ringCol, a))));
                 c.g.DrawArc(&pen, -q, -q * 0.24f, 2 * q, q * 0.48f, front ? 0.f : 180.f, 180.f);
             }
         };
@@ -288,8 +292,61 @@ void visual(C &c, int mode, float X, float Y, float w, float h, float t, bool de
         break;
     }
     case 4: {
-        // Scene 4: Borealis — volumetric northern lights curtains over dark hills + frozen lake reflection.
+        // Scene 4: Borealis — volumetric northern lights curtains.
+        // Standalone visualizer (overlay == false): full arctic night sky + mountains + frozen lake.
+        // Wallpaper overlay (overlay == true): transparent luminous aurora ribbons & soft glow scaled by p.intensity.
         float horizY = h * 0.18f; // In centered coordinates: ~68% down the frame
+        if (overlay) {
+            float sNorm = clamp((float(p.intensity) - 5.f) / 95.f, 0.f, 1.f);
+            float visScale = 0.08f + 0.92f * sNorm;
+            // Subtle upper-sky atmospheric tint fading completely to transparent before mid-screen.
+            int veilA = int(clamp(5.f + 38.f * sNorm + 10.f * e * visScale, 3.f, 56.f));
+            U veilCol = mix(0xff205a74, ac, 0.24f);
+            c.fade(-w * 0.5f, -h * 0.5f, w, h * 0.34f, 0, op(veilCol, veilA), op(veilCol, 0), true);
+            // Soft upper starlight glints scaled strictly by intensity.
+            for (int i = 0; i < 42; i++) {
+                float sx = (seed(i + 201) - 0.5f) * w;
+                float sy = -h * 0.48f + seed(i + 311) * (h * 0.52f);
+                float tw = 0.45f + 0.55f * sinf(t * 2.2f + i * 1.7f);
+                int starA = int(clamp((8.f + 122.f * sNorm) * tw, 3.f, 145.f));
+                c.circle(sx, sy, z * (0.55f + 0.75f * seed(i + 7)), op(0xffeaf4ff, starA));
+            }
+            // Translucent 3-stop volumetric aurora ribbons + soft downward ambient shimmer (zero opaque backdrop!).
+            int nCols = clamp(84 + p.detail, 84, 160);
+            float step = w / float(nCols);
+            for (int i = 0; i <= nCols; i++) {
+                float q = float(i) / float(nCols);
+                float x = (q - 0.5f) * w;
+                float f = freq(i * 48 / nCols);
+                float fold = 0.13f * sinf(q * 5.0f + t * 0.55f) + 0.06f * cosf(q * 9.5f - t * 0.32f) - f * 0.07f;
+                float baseY = h * (-0.06f + fold);
+                float rayH = h * (0.40f + 0.16f * cosf(q * 3.8f - t * 0.4f) + f * 0.16f + 0.05f * seed(i));
+                float topY = baseY - rayH;
+                float botY = baseY + h * 0.075f;
+                U colMain = mix(0xff3ce6b4, 0xff6e7cf0, 0.32f + 0.36f * sinf(q * 4.5f + t * 0.6f));
+                U colTop = mix(colMain, ac, 0.24f * (0.5f + 0.5f * cosf(q * 6.f - t)));
+                float energyMul = 0.85f + 0.38f * e + 0.16f * seed(i + 13);
+                int peakA = int(clamp((14.f + 148.f * sNorm) * energyMul, 7.f, 198.f));
+
+                LinearGradientBrush gr(PointF(x, topY), PointF(x, botY), Color(op(colTop, 0)), Color(op(colMain, 0)));
+                Color stops[4] = {Color(op(colTop, 0)), Color(c.ca(op(colMain, int(peakA * 0.56f)))),
+                                  Color(c.ca(op(mix(colMain, 0xffd0fff0, 0.38f), peakA))), Color(op(colMain, 0))};
+                REAL pos[4] = {0.f, 0.48f, 0.84f, 1.f};
+                gr.SetInterpolationColors(stops, pos, 4);
+                c.g.FillRectangle(&gr, x, topY, step + 1.4f, botY - topY);
+
+                // Soft translucent downward shimmer below ribbon crest (fades completely to 0).
+                float refTop = botY - h * 0.03f;
+                float refH = rayH * 0.34f;
+                int refA = max(2, int(peakA * 0.20f));
+                LinearGradientBrush refBr(PointF(x, refTop), PointF(x, refTop + refH),
+                                          Color(c.ca(op(colMain, refA))), Color(op(colTop, 0)));
+                c.g.FillRectangle(&refBr, x + sinf(t * 1.8f + i * 0.4f) * 1.0f, refTop, step + 1.4f, refH);
+            }
+            break;
+        }
+
+        // Standalone Borealis scene (Visualizer tab / F11 / FACE widget / screenshot).
         // Deep arctic night sky backdrop
         c.fade(-w * 0.5f, -h * 0.5f, w, h * 0.68f, 0, 0xff060a14, 0xff101a32, true);
         // Starfield
@@ -481,6 +538,15 @@ struct Backing {
 // Screen-space alpha layer. Avoid a GDI+ state stack and two transforms per particle.
 // The output buffer is a top-down premultiplied BGRA DIB, never the wallpaper itself.
 bool particlesEnabled(){return p.overlays && !paused && p.effect!=0;}
+bool musicOverlayVisible(int modeIdx = -1) {
+    int m = modeIdx >= 0 ? modeIdx : p.mode;
+    return activeMusicPlacement(m).opacityPct > 0;
+}
+bool desktopEffectActive() {
+    if (!particlesEnabled()) return false;
+    if (p.effect == 5 && !musicOverlayVisible()) return false;
+    return true;
+}
 void particleOverlay(Surface &dst, int fx, float time){
     if(!dst.data)return;
     const int w=dst.w,h=dst.h;
@@ -521,15 +587,66 @@ void particleOverlay(Surface &dst, int fx, float time){
     }
 }
 
+// Renders a single musical overlay scene within its placement rect and applies opacity ONCE to the assembled layer.
+void drawMusicOverlay(C &c, int modeIdx, float x, float y, float w, float h, float t, bool demo,
+                      const MusicPlacement &mpRaw, Surface *scratch = nullptr, bool applyOpacityHere = true) {
+    MusicPlacement mp = mpRaw;
+    mp.clampValues();
+    if (mp.opacityPct <= 0 || w < 1.f || h < 1.f) return;
+    int m = clamp(modeIdx, 0, MUSIC_SCENES - 1);
+    auto r = musicLayout::computeRect(x, y, w, h, mp);
+    if (!applyOpacityHere || mp.opacityPct >= 100) {
+        visual(c, m, r.x, r.y, r.w, r.h, t, demo, true);
+        return;
+    }
+    // Translucent composite over an already-painted background (Studio / Stage):
+    // render full-strength music scene into a reusable transparent surface sized to device pixels,
+    // then blend onto c once via ColorMatrix so internal elements (e.g. Saturn sphere + rings + shadow) fade together.
+    PointF pts[2] = {{r.x, r.y}, {r.x + r.w, r.y + r.h}};
+    int bw = max(1, int(ceilf(r.w * c.scale))), bh = max(1, int(ceilf(r.h * c.scale)));
+    if (c.g.TransformPoints(CoordinateSpaceDevice, CoordinateSpaceWorld, pts, 2) == Ok) {
+        bw = max(1, int(lroundf(fabsf(pts[1].X - pts[0].X))));
+        bh = max(1, int(lroundf(fabsf(pts[1].Y - pts[0].Y))));
+    }
+    bw = clamp(bw, 1, 4096);
+    bh = clamp(bh, 1, 4096);
+    Surface &buf = scratch ? *scratch : musicEditor.scratch;
+    buf.reset(bw, bh);
+    if (!buf.bitmap) return;
+    {
+        C mc(buf.bitmap.get(), c.scale, nullptr, 0, FX);
+        mc.g.ResetTransform();
+        mc.g.ScaleTransform(bw / r.w, bh / r.h);
+        visual(mc, m, 0.f, 0.f, r.w, r.h, t, demo, true);
+    }
+    float finalA = clamp(mp.opacityPct * 0.01f * c.alpha, 0.f, 1.f);
+    if (finalA <= 0.002f) return;
+    ImageAttributes attr;
+    ColorMatrix cm = {{{1, 0, 0, 0, 0},
+                       {0, 1, 0, 0, 0},
+                       {0, 0, 1, 0, 0},
+                       {0, 0, 0, finalA, 0},
+                       {0, 0, 0, 0, 1}}};
+    attr.SetColorMatrix(&cm, ColorMatrixFlagsDefault, ColorAdjustTypeBitmap);
+    auto st = c.g.Save();
+    c.g.SetInterpolationMode(InterpolationModeBilinear);
+    c.g.DrawImage(buf.bitmap.get(), RectF(r.x, r.y, r.w, r.h), 0.f, 0.f, float(bw), float(bh), UnitPixel, &attr);
+    c.g.Restore(st);
+}
+
 void ambient(C &c, int fx, float x, float y, float w, float h, float t, bool demo = false,
-             Backing *cache = nullptr) {
+             Backing *cache = nullptr, bool applyMusicOpacity = true,
+             const MusicPlacement *musicOverride = nullptr) {
     if (!fx || !p.overlays || paused) return;
     auto st = c.g.Save();
     c.g.SetClip(RectF(x, y, w, h), CombineModeIntersect);
     if (fx == 5 || fx == 3 || fx == 4 || fx == 6) {
-        if (fx == 5) visual(c, p.mode, x, y, w, h, t, demo);
-        if (fx == 3) visual(c, 5, x, y + h * .46f, w, h * .54f, t, demo);
-        if (fx == 4) visual(c, 4, x, y, w, h, t, demo);
+        if (fx == 5) {
+            MusicPlacement mp = musicOverride ? *musicOverride : activeMusicPlacement(p.mode);
+            drawMusicOverlay(c, p.mode, x, y, w, h, t, demo, mp, nullptr, applyMusicOpacity);
+        }
+        if (fx == 3) visual(c, 5, x, y + h * .46f, w, h * .54f, t, demo, true);
+        if (fx == 4) visual(c, 4, x, y, w, h, t, demo, true);
         if (fx == 6) {
             float z = min(w, h) * .04f;
             for (int i = 0; i < 16; i++)

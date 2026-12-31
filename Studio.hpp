@@ -105,7 +105,7 @@ void side(C &c) {
     c.box(12, 584, 216, 76, 12, panel, edge);
     c.tx(tr(L"Память", L"Memory"), 24, 596, 104, 18, 12, dim);
     c.circle(152, 605, 3, p.eco ? positive : dim);
-    c.mono(p.eco ? tr(L"Эко", L"Eco") : num(p.fps) + tr(L" к/с", L" fps"), 160, 596, 56, 18, 11, muted, 2);
+    c.mono(p.eco ? tr(L"Эко", L"Eco") : num(displays::fps()) + tr(L" к/с", L" fps"), 160, 596, 56, 18, 11, muted, 2);
     float appMb = motion.numsInit ? motion.dispOurs : load.ours;
     int cpuVal = motion.numsInit ? int(lroundf(motion.dispCpu)) : load.cpu;
     c.mono(fmt(tr(L"%.1f МБ", L"%.1f MB"), appMb), 24, 620, 128, 28, 19, fg);
@@ -137,6 +137,7 @@ inline uint64_t blend(uint64_t a,uint64_t b,unsigned t){
 inline vector<U> buffer;
 inline vector<Span> mapX;
 inline void release(){vector<U>().swap(buffer);vector<Span>().swap(mapX);}
+template<int bandHeight=64>
 inline bool draw(C &c,Bitmap &image,float x,float y,float w,float h,float r,float fx,float fy,float opacity){
     PointF pts[]={{x,y},{x+w,y+h}};
     if(c.g.TransformPoints(CoordinateSpaceDevice,CoordinateSpaceWorld,pts,2)!=Ok) return false;
@@ -144,7 +145,8 @@ inline bool draw(C &c,Bitmap &image,float x,float y,float w,float h,float r,floa
     int dw=int(lroundf(pts[1].X))-left,dh=int(lroundf(pts[1].Y))-top;
     int iw=int(image.GetWidth()),ih=int(image.GetHeight());
     if(iw<1||ih<1||dw<1||dh<1||LL(dw)*dh>8000000) return false;
-    buffer.resize(size_t(dw)*dh);
+    // Bound scratch to one band. Sampling stays in full-image coordinates.
+    buffer.resize(size_t(dw)*min(dh,bandHeight));
     mapX.resize(dw);
     float step=min(float(iw)/dw,float(ih)/dh);
     float ox=(iw-step*dw)*fx-.5f,oy=(ih-step*dh)*fy-.5f;
@@ -153,20 +155,6 @@ inline bool draw(C &c,Bitmap &image,float x,float y,float w,float h,float r,floa
     Rect rect(0,0,iw,ih);
     if(image.LockBits(&rect,ImageLockModeRead,PixelFormat32bppPARGB,&pixels)!=Ok) return false;
     auto row=[&](int n){return reinterpret_cast<const U*>(static_cast<BYTE*>(pixels.Scan0)+ptrdiff_t(n)*pixels.Stride);};
-    for(int j=0;j<dh;j++){
-        Span v=sample(oy+(j+.5f)*step,ih);
-        const U *a=row(v.a),*b=row(v.b);
-        U *dst=buffer.data()+size_t(j)*dw;
-        for(int i=0;i<dw;i++){
-            const Span &u=mapX[i];
-            uint64_t p0=blend(split(a[u.a]),split(a[u.b]),u.t);
-            uint64_t p1=blend(split(b[u.a]),split(b[u.b]),u.t);
-            dst[i]=pack(blend(p0,p1,v.t));
-        }
-    }
-    image.UnlockBits(&pixels);
-    Bitmap scaled(dw,dh,dw*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(buffer.data()));
-    if(scaled.GetLastStatus()!=Ok)return false;
     auto save=c.g.Save();
     c.g.ResetTransform();
     c.g.SetInterpolationMode(InterpolationModeNearestNeighbor); // one source pixel per device pixel
@@ -178,7 +166,26 @@ inline bool draw(C &c,Bitmap &image,float x,float y,float w,float h,float r,floa
         ColorMatrix m={{{1,0,0,0,0},{0,1,0,0,0},{0,0,1,0,0},{0,0,0,a,0},{0,0,0,0,1}}};
         attr.SetColorMatrix(&m);
     }
-    auto status=c.g.DrawImage(&scaled,Rect(left,top,dw,dh),0,0,dw,dh,UnitPixel,a<.999f?&attr:nullptr);
+    Status status=Ok;
+    for(int base=0;base<dh && status==Ok;base+=bandHeight){
+        int rows=min(bandHeight,dh-base);
+        for(int j=base;j<base+rows;j++){
+            Span v=sample(oy+(j+.5f)*step,ih);
+            const U *a=row(v.a),*b=row(v.b);
+            U *dst=buffer.data()+size_t(j-base)*dw;
+            for(int i=0;i<dw;i++){
+                const Span &u=mapX[i];
+                uint64_t p0=blend(split(a[u.a]),split(a[u.b]),u.t);
+                uint64_t p1=blend(split(b[u.a]),split(b[u.b]),u.t);
+                dst[i]=pack(blend(p0,p1,v.t));
+            }
+        }
+        Bitmap scaled(dw,rows,dw*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(buffer.data()));
+        status=scaled.GetLastStatus();
+        if(status==Ok)
+            status=c.g.DrawImage(&scaled,Rect(left,top+base,dw,rows),0,0,dw,rows,UnitPixel,a<.999f?&attr:nullptr);
+    }
+    image.UnlockBits(&pixels);
     c.g.Restore(save);
     return status==Ok;
 }
@@ -509,6 +516,11 @@ void wallPage(C &c) {
         c.tx(tr(L"Анимация", L"Animation"), float(CX + CW - 128), 368, 76, 24, 13, muted, 0, 2);
         c.toggle(A_OVERLAYS, float(CX + CW - 38), 369, p.overlays!=0);
 
+        if (p.effect == 5) {
+            int m = clamp(p.mode, 0, MUSIC_SCENES - 1);
+            wstring label = wstring(scene[m]) + L" · " + num(p.musicLayout[m].sizePct) + L"%";
+            c.btn(A_MUSIC_EDIT, float(CX + 322), 362, 232, 30, label, 0xe9e9, 0);
+        }
         int xx = CX;
         int widthsFx[] = {132, 112, 88, 96, 108, 116, 124}; // sum = 776 + 6*8 = 824 exact!
         for (int j = 0; j < 7; j++) {
@@ -588,34 +600,34 @@ void widgetsPage(C &c) {
 void dockPage(C &c) {
     {
         StaggerScope sg(c, 0);
-        row(c, A_DOCK, CX, 76, 404, tr(L"Док", L"Dock"), tr(L"Ярлыки и открытые приложения", L"Shortcuts and running apps"), p.dock != 0, 0xe8a9, 60);
+        row(c, A_DOCK, CX, 76, 404, tr(L"Док", L"Dock"), tr(L"Ярлыки и открытые приложения", L"Shortcuts and running apps"), p.dock != 0, 0xe8a9, 58);
         row(c, A_ISLAND, CX + 420, 76, 404, tr(L"Остров", L"Island"), tr(L"Музыка, обои, фокус и задачи", L"Music, wallpapers, focus and tasks"), p.island != 0, 0xe8d6,
-            60);
+            58);
     }
     {
         StaggerScope sg(c, 1);
-        c.box(float(CX), 148, float(CW), 164, 12, panel, edge);
-        c.tx(tr(L"Ярлыки дока", L"Dock shortcuts"), float(CX + 20), 160, 140, 26, 15, fg, 1);
-        c.mono(fmt(L"%d / 12", int(pins.size())), float(CX + 136), 160, 72, 26, 12, dim);
-        c.btn(A_DOCK_TOP, float(CX + CW - 304), 158, 152, 32, tr(L"Док поверх окон", L"Dock on top"), 0xe718, dockAbove() ? 4 : 0);
-        c.btn(A_ADD, float(CX + CW - 144), 158, 124, 32, tr(L"Добавить", L"Add"), 0xe710, 1);
+        c.box(float(CX), 144, float(CW), 152, 12, panel, edge);
+        c.tx(tr(L"Ярлыки дока", L"Dock shortcuts"), float(CX + 20), 154, 140, 26, 15, fg, 1);
+        c.mono(fmt(L"%d / 12", int(pins.size())), float(CX + 136), 154, 72, 26, 12, dim);
+        c.btn(A_DOCK_TOP, float(CX + CW - 304), 152, 152, 30, tr(L"Док поверх окон", L"Dock on top"), 0xe718, dockAbove() ? 4 : 0);
+        c.btn(A_ADD, float(CX + CW - 144), 152, 124, 30, tr(L"Добавить", L"Add"), 0xe710, 1);
 
-        if (pins.empty()) c.tx(tr(L"Перетащите сюда ярлык или файл", L"Drop a file or shortcut here"), float(CX + 20), 204, 480, 52, 13.5f, dim);
+        if (pins.empty()) c.tx(tr(L"Перетащите сюда ярлык или файл", L"Drop a file or shortcut here"), float(CX + 20), 196, 480, 52, 13.5f, dim);
         for (int i = 0; i < (int)pins.size(); i++) {
             float xx = float(CX + 20 + 66 * i);
-            c.hit(A_UNPIN + i, xx, 202, 58, 56);
+            c.hit(A_UNPIN + i, xx, 194, 58, 56);
             float hv = c.hoverT(A_UNPIN + i);
-            c.box(xx, 202, 58, 56, 8, mix(surfRaised, surfRaisedHi, hv), mix(edge, edgeHi, hv));
+            c.box(xx, 194, 58, 56, 8, mix(surfRaised, surfRaisedHi, hv), mix(edge, edgeHi, hv));
             if (pins[i].icon && pins[i].icon->img)
-                c.img(pins[i].icon->img.get(), xx + 12, 213, 34, 34);
+                c.img(pins[i].icon->img.get(), xx + 12, 205, 34, 34);
             else
-                c.ic(0xe8a5, xx + 29, 230, 18, muted);
+                c.ic(0xe8a5, xx + 29, 222, 18, muted);
             if (hv > 0.1f) {
                 if (c.b && c.b->down >= A_UNPIN && c.b->down < A_UNPIN + 12 && c.b->down != i + A_UNPIN) {
-                    c.box(xx, 202, 58, 56, 8, op(ac, 36), ac, 1.5f);
+                    c.box(xx, 194, 58, 56, 8, op(ac, 36), ac, 1.5f);
                 } else {
-                    c.circle(xx + 48, 212, 8.5f, op(bgSidebar, int(230 * hv)), op(edgeHi, int(255 * hv)));
-                    c.ic(0xe711, xx + 48, 212, 9, op(fg, int(255 * hv)));
+                    c.circle(xx + 48, 204, 8.5f, op(bgSidebar, int(230 * hv)), op(edgeHi, int(255 * hv)));
+                    c.ic(0xe711, xx + 48, 204, 9, op(fg, int(255 * hv)));
                 }
             }
         }
@@ -623,34 +635,252 @@ void dockPage(C &c) {
         c.tx(hot >= A_UNPIN && hot < A_UNPIN + int(pins.size())
                  ? pins[hot - A_UNPIN].name + tr(L" — перетащите для сортировки или нажмите, чтобы убрать", L" — drag to reorder or click to remove")
                  : tr(L"Перетащите значок для сортировки, щелчок убирает ярлык из дока", L"Drag to reorder, click to unpin"),
-             float(CX + 20), 274, float(CW - 40), 24, 12.5f, dim);
+             float(CX + 20), 262, float(CW - 40), 24, 12.f, dim);
+
+        // Resizable Dock control bar (70%..150% slider + quick presets)
+        const int dsz = clamp(p.size[DOCK], 70, 150);
+        c.box(float(CX), 306, float(CW), 58, 12, panel, edge);
+        c.tx(tr(L"Размер дока", L"Dock size"), float(CX + 20), 313, 180, 20, 13.f, fg, 1);
+        c.mono(num(dsz) + L"%", float(CX + 380), 313, 64, 20, 12.f, fg, 2);
+        {
+            float sx = float(CX + 20), sy = 338.f, sw0 = 424.f;
+            float norm = clamp(float(dsz - 70) / 80.f, 0.f, 1.f);
+            c.hit(A_DOCK_SIZE, sx - 6.f, sy - 8.f, sw0 + 12.f, 22.f);
+            float shv = c.hoverT(A_DOCK_SIZE);
+            c.box(sx, sy + 1.f, sw0, 4.f, 2.f, edgeHi);
+            if (norm > 0.002f) c.box(sx, sy + 1.f, sw0 * norm, 4.f, 2.f, ac);
+            float kx = sx + sw0 * norm;
+            if (shv > 0.02f) c.circle(kx, sy + 3.f, 10.f, op(ac, int(44 * shv)));
+            c.circle(kx, sy + 3.f, 6.f + shv * 1.2f, 0xffffffff, ac, 1.5f);
+        }
+        c.btn(A_DOCK_SIZE_85, float(CX + 464), 320, 62, 30, L"85%", 0, dsz == 85 ? 4 : 0);
+        c.btn(A_DOCK_SIZE_100, float(CX + 532), 320, 66, 30, L"100%", 0, dsz == 100 ? 4 : 0);
+        c.btn(A_DOCK_SIZE_120, float(CX + 604), 320, 66, 30, L"120%", 0, dsz == 120 ? 4 : 0);
+        c.tx(tr(L"Также Ctrl + колесо", L"Also Ctrl + wheel"), float(CX + 680), 320, 128, 30, 11.5f, dim, 0, 2);
     }
     {
         StaggerScope sg(c, 2);
-        row(c, A_HIDETASKBAR, CX, 324, 404, tr(L"Скрывать панель задач Windows", L"Hide Windows taskbar"),
-            tr(L"Окна на всю высоту экрана, возврат при выходе", L"Use full display height. Restored on exit."), replaceBar() != 0, 0xe738, 60);
-        row(c, A_AUTOHIDE, CX + 420, 324, 404, tr(L"Скрывать док", L"Auto-hide dock"), tr(L"Появляется у нижней границы экрана", L"Move to the bottom edge to reveal"),
-            dockAuto() != 0, 0xe70d, 60);
-        row(c, A_PIXEL, CX, 396, 404, tr(L"Точечные значки", L"Dot matrix icons"), tr(L"При наведении виден оригинал", L"Hover to show the original icon"), p.pixel != 0, 0xe80a,
-            60);
-        row(c, A_ZOOM, CX + 420, 396, 404, tr(L"Увеличение значков", L"Icon magnification"), tr(L"Плавный масштаб при наведении", L"Smooth scaling on hover"), p.zoom != 0,
-            0xe8a3, 60);
-        row(c, A_HOVER, CX, 468, 404, tr(L"Открывать при наведении", L"Expand on hover"), tr(L"Остров раскрывается под курсором", L"Expand island under the pointer"),
-            p.hover != 0, 0xe7c9, 60);
-        row(c, A_OVER, CX + 420, 468, 404, tr(L"Поверх окон", L"Always on top"), tr(L"Только остров, кроме полного экрана", L"Island only, except in fullscreen"), p.top != 0,
-            0xe718, 60);
-        row(c, A_BAR, CX, 540, 404, tr(L"Верхняя панель", L"Top bar"), tr(L"Активное окно, громкость и дата", L"Active window, volume and date"), p.bar != 0,
-            0xe770, 60);
-        row(c, A_OSD, CX + 420, 540, 404, tr(L"Уведомления в острове", L"Island alerts"),
-            tr(L"Громкость, раскладка, копирование и фокус", L"Volume, layout, clipboard and focus"), p.osd != 0, 0xea8f, 60);
-        row(c,A_ZEN,CX,612,404,tr(L"Режим дзен",L"Zen mode"),
-            zenHotkey ? L"Win + Alt + Z":tr(L"Скрыть виджеты и панели",L"Hide widgets and bars"),zenMode,0xe708,60);
-        row(c,A_FLOAT,CX+420,612,404,tr(L"Плавающий остров",L"Floating island"),
-            p.floating?tr(L"Остров с отступом от края",L"Gap above the island"):tr(L"Чёлка у верхнего края",L"Notch at the top edge"),p.floating!=0,0xe8a7,60);
+        row(c, A_HIDETASKBAR, CX, 374, 404, tr(L"Скрывать панель задач Windows", L"Hide Windows taskbar"),
+            tr(L"Окна на всю высоту экрана, возврат при выходе", L"Use full display height. Restored on exit."), replaceBar() != 0, 0xe738, 54);
+        row(c, A_AUTOHIDE, CX + 420, 374, 404, tr(L"Скрывать док", L"Auto-hide dock"), tr(L"Появляется у нижней границы экрана", L"Move to the bottom edge to reveal"),
+            dockAuto() != 0, 0xe70d, 54);
+        row(c, A_PIXEL, CX, 436, 404, tr(L"Точечные значки", L"Dot matrix icons"), tr(L"При наведении виден оригинал", L"Hover to show the original icon"), p.pixel != 0, 0xe80a,
+            54);
+        row(c, A_ZOOM, CX + 420, 436, 404, tr(L"Увеличение значков", L"Icon magnification"), tr(L"Плавный масштаб при наведении", L"Smooth scaling on hover"), p.zoom != 0,
+            0xe8a3, 54);
+        row(c, A_HOVER, CX, 498, 404, tr(L"Открывать при наведении", L"Expand on hover"), tr(L"Остров раскрывается под курсором", L"Expand island under the pointer"),
+            p.hover != 0, 0xe7c9, 54);
+        row(c, A_OVER, CX + 420, 498, 404, tr(L"Поверх окон", L"Always on top"), tr(L"Только остров, кроме полного экрана", L"Island only, except in fullscreen"), p.top != 0,
+            0xe718, 54);
+        row(c, A_BAR, CX, 560, 404, tr(L"Верхняя панель", L"Top bar"), tr(L"Активное окно, громкость и дата", L"Active window, volume and date"), p.bar != 0,
+            0xe770, 54);
+        row(c, A_OSD, CX + 420, 560, 404, tr(L"Уведомления в острове", L"Island alerts"),
+            tr(L"Громкость, раскладка, копирование и фокус", L"Volume, layout, clipboard and focus"), p.osd != 0, 0xea8f, 54);
+        row(c,A_ZEN,CX,622,404,tr(L"Режим дзен",L"Zen mode"),
+            zenHotkey ? L"Win + Alt + Z":tr(L"Скрыть виджеты и панели",L"Hide widgets and bars"),zenMode,0xe708,54);
+        row(c,A_FLOAT,CX+420,622,404,tr(L"Плавающий остров",L"Floating island"),
+            p.floating?tr(L"Остров с отступом от края",L"Gap above the island"):tr(L"Чёлка у верхнего края",L"Notch at the top edge"),p.floating!=0,0xe8a7,54);
+    }
+}
+
+void musicEditorPage(C &c) {
+    const int m = clamp(musicEditor.mode, 0, MUSIC_SCENES - 1);
+    MusicPlacement d = musicEditor.draft;
+    d.clampValues();
+    const bool appliedOnDesk = deskOn() && wallRenderActive() && p.effect == 5 && p.mode == m;
+    const bool pausedOrOff = paused || !p.overlays;
+
+    // Header row: scene identity + applied status badge
+    {
+        StaggerScope sg(c, 0);
+        c.mono(fmt(L"%02d / 11", m + 1), float(CX), 74, 62, 20, 12.f, ac);
+        c.tx(scene[m], float(CX + 66), 70, 390, 28, 20.f, fg, 2);
+        c.tx(tr(L"Настройка сцены поверх обоев", L"Desktop wallpaper overlay layout"), float(CX), 98, 420, 18, 12.5f, muted);
+
+        wstring stText = appliedOnDesk ? tr(L"Активна на столе", L"Active on desktop")
+                                       : tr(L"Только в макете", L"Mockup preview");
+        float stW = max(140.f, ceilf(c.measureW(stText, 12.f, FONT_UI_MED)) + 34.f);
+        float stX = float(CX + CW) - stW;
+        c.box(stX, 78, stW, 28, 8, panel, edge);
+        c.circle(stX + 14.f, 92.f, 3.5f, appliedOnDesk ? positive : muted);
+        c.tx(stText, stX + 24.f, 78, stW - 30.f, 28, 12.f, fg, 1);
+    }
+
+    // Left column: aspect-accurate monitor mockup with live wallpaper + music overlay + draggable selection frame
+    const float leftX = float(CX), leftY = 122.f, leftW = 492.f, leftH = 446.f;
+    {
+        StaggerScope sg(c, 0);
+        c.box(leftX, leftY, leftW, leftH, 12, panel, edge);
+
+        // Aspect-preserving monitor viewport with clean padding inside the left card
+        const float padX = leftX + 16.f, padY = leftY + 16.f, padW = leftW - 32.f, padH = 368.f;
+        float monW = float(max(1, sw)), monH = float(max(1, sh));
+        auto mr = musicLayout::fitAspect(padX, padY, padW, padH, monW, monH);
+        musicEditor.lastMockupRect = mr;
+
+        bool prevDay = c.day;
+        c.day = false;
+        c.box(mr.x - 1.f, mr.y - 1.f, mr.w + 2.f, mr.h + 2.f, 8.f, 0xff0d0e13, 0x34ffffff, 1.f);
+        auto stClip = c.g.Save();
+        GraphicsPath clipPath;
+        roundPath(clipPath, mr.x, mr.y, mr.w, mr.h, 7.f);
+        c.g.SetClip(&clipPath, CombineModeIntersect);
+
+        // Reuse already available desktop frame or poster — never opens a second video decoder!
+        int slot = wallLib::desktopSlot();
+        const bool isVideo = videoBridge.hasVideo && videoBridge.hasVideo(slot);
+        Bitmap *bgFrame = isVideo ? (videoBridge.cachedFrame ? videoBridge.cachedFrame(slot) : nullptr)
+                                  : preview(slot);
+        if (bgFrame)
+            studioRaster::photo(c, bgFrame, mr.x, mr.y, mr.w, mr.h, 0.f);
+        else
+            c.fade(mr.x, mr.y, mr.w, mr.h, 0.f, 0xff161820, 0xff0b0c10, true);
+
+        // Render music scene preview at draft placement & opacity (0% leaves pure wallpaper)
+        drawMusicOverlay(c, m, mr.x, mr.y, mr.w, mr.h, phase(), !p.audio, d, &musicEditor.scratch, true);
+
+        // Selection frame & grab handle (always visible in editor, even at 0% opacity!)
+        auto sr = musicLayout::computeRect(mr.x, mr.y, mr.w, mr.h, d);
+        if (!d.isFullSize()) {
+            // Subtle center guide lines when centered on either axis
+            if (abs(d.posX - 5000) <= 60)
+                c.line(mr.x + mr.w * 0.5f, mr.y + 4.f, mr.x + mr.w * 0.5f, mr.y + mr.h - 4.f, 0x2cffffff, 1.f);
+            if (abs(d.posY - 5000) <= 60)
+                c.line(mr.x + 4.f, mr.y + mr.h * 0.5f, mr.x + mr.w - 4.f, mr.y + mr.h * 0.5f, 0x2cffffff, 1.f);
+        }
+
+        // Crisp dark halo + accent frame so selection is readable on both dark & white wallpapers
+        c.box(sr.x + 0.5f, sr.y + 0.5f, max(2.f, sr.w - 1.f), max(2.f, sr.h - 1.f), 5.f, 0, 0x88000000, 2.8f);
+        c.box(sr.x + 0.5f, sr.y + 0.5f, max(2.f, sr.w - 1.f), max(2.f, sr.h - 1.f), 5.f, 0,
+              musicEditor.mockupDragging ? 0xffffffff : op(ac, 235), 1.5f);
+
+        // Corner L-brackets
+        float tk = clamp(min(sr.w, sr.h) * 0.16f, 6.f, 14.f);
+        float rx1 = sr.x + sr.w - 1.f, ry1 = sr.y + sr.h - 1.f;
+        for (int corner = 0; corner < 4; ++corner) {
+            float cx0 = (corner & 1) ? rx1 : sr.x + 1.f;
+            float cy0 = (corner & 2) ? ry1 : sr.y + 1.f;
+            float dx = (corner & 1) ? -tk : tk;
+            float dy = (corner & 2) ? -tk : tk;
+            c.line(cx0, cy0, cx0 + dx, cy0, 0xffffffff, 2.f);
+            c.line(cx0, cy0, cx0, cy0 + dy, 0xffffffff, 2.f);
+        }
+
+        // Small center drag grip badge (visible at 0% opacity too!)
+        float gcx = sr.x + sr.w * 0.5f, gcy = sr.y + sr.h * 0.5f;
+        float pillW = d.opacityPct == 0 ? 78.f : 44.f, pillH = 22.f;
+        float px = clamp(gcx - pillW * 0.5f, mr.x + 4.f, mr.x + mr.w - pillW - 4.f);
+        float py = clamp(gcy - pillH * 0.5f, mr.y + 4.f, mr.y + mr.h - pillH - 4.f);
+        c.box(px, py, pillW, pillH, 11.f, 0xcc101218, 0x58ffffff, 1.f);
+        if (d.opacityPct == 0) {
+            c.mono(L"0%", px, py, pillW, pillH, 11.f, 0xffffffff, 1);
+        } else {
+            c.ic(d.isFullSize() ? 0xe72e : 0xe7c2, px + pillW * 0.5f, py + pillH * 0.5f, 12.f, 0xffffffff);
+        }
+
+        c.g.Restore(stClip);
+        c.day = prevDay;
+
+        // Register mockup drag hit area
+        c.hit(A_MUSIC_MOCKUP, mr.x, mr.y, mr.w, mr.h);
+
+        // Contextual hint bar beneath mockup
+        wstring hint = pausedOrOff
+                           ? tr(L"Эффекты на паузе или выключены — на столе не видно, но макет можно настроить",
+                                L"Effects are paused or off — hidden on desktop, mockup remains editable")
+                           : d.isFullSize()
+                                 ? tr(L"Уменьши размер, чтобы переместить", L"Reduce size to move")
+                                 : d.opacityPct == 0
+                                       ? tr(L"0% — сцена полностью скрыта на рабочем столе",
+                                            L"0% — scene is fully hidden on the desktop")
+                                       : tr(L"Перетащи рамку мышью или сдвинь стрелками (Shift — шаг 5%)",
+                                            L"Drag the frame or nudge with arrow keys (Shift = 5% step)");
+        c.tx(hint, leftX + 16.f, leftY + leftH - 44.f, leftW - 32.f, 34.f, 12.f,
+             pausedOrOff || d.isFullSize() ? ac : muted, 0, 1);
+    }
+
+    // Right column: Size, Opacity, 3x3 Alignment grid, Center, Reset, Move on desktop
+    const float rightX = float(CX + 504), rightY = 122.f, rightW = 320.f, rightH = 446.f;
+    {
+        StaggerScope sg(c, 1);
+        c.box(rightX, rightY, rightW, rightH, 12, panel, edge);
+        const float ix = rightX + 20.f, iw = rightW - 40.f;
+
+        // Size slider (15..100%, normalized (sizePct - 15) / 85)
+        c.tx(tr(L"Размер", L"Size"), ix, rightY + 18.f, iw - 54.f, 20.f, 13.5f, fg, 1);
+        c.mono(num(d.sizePct) + L"%", ix + iw - 54.f, rightY + 18.f, 54.f, 20.f, 12.5f, muted, 2);
+        seekbar(c, A_MUSIC_SIZE, ix, rightY + 52.f, iw, clamp((d.sizePct - 15.f) / 85.f, 0.f, 1.f));
+        c.mono(L"15%", ix, rightY + 62.f, 60.f, 16.f, 10.5f, dim, 0);
+        c.mono(L"100%", ix + iw - 60.f, rightY + 62.f, 60.f, 16.f, 10.5f, dim, 2);
+
+        // Opacity slider (0..100%, true zero supported + clear endpoint labels)
+        c.tx(tr(L"Непрозрачность", L"Opacity"), ix, rightY + 90.f, iw - 54.f, 20.f, 13.5f, fg, 1);
+        c.mono(num(d.opacityPct) + L"%", ix + iw - 54.f, rightY + 90.f, 54.f, 20.f, 12.5f, muted, 2);
+        seekbar(c, A_MUSIC_OPACITY, ix, rightY + 124.f, iw, clamp(d.opacityPct * 0.01f, 0.f, 1.f));
+        c.tx(tr(L"0% Скрыто", L"0% Hidden"), ix, rightY + 134.f, 120.f, 16.f, 11.f, dim, 0);
+        c.tx(tr(L"100% Ярко", L"100% Full"), ix + iw - 120.f, rightY + 134.f, 120.f, 16.f, 11.f, dim, 0, 2);
+
+        c.line(ix, rightY + 162.f, ix + iw, rightY + 162.f, edge);
+
+        // Position section + 3x3 alignment grid
+        c.tx(tr(L"Положение", L"Position"), ix, rightY + 174.f, 120.f, 20.f, 13.5f, fg, 1);
+        c.mono(fmt(L"X %d%% · Y %d%%", int(lroundf(d.posX / 100.f)), int(lroundf(d.posY / 100.f))),
+               ix + 120.f, rightY + 174.f, iw - 120.f, 20.f, 11.5f, muted, 2);
+
+        const int gridVals[3] = {0, 5000, 10000};
+        const float cellW = 89.f, cellH = 30.f, cellGap = 6.5f;
+        for (int row = 0; row < 3; ++row) {
+            for (int col = 0; col < 3; ++col) {
+                int idx = row * 3 + col;
+                int id = A_MUSIC_ALIGN + idx;
+                float cx = ix + col * (cellW + cellGap);
+                float cy = rightY + 202.f + row * (cellH + cellGap);
+                c.hit(id, cx, cy, cellW, cellH);
+                float hv = c.hoverT(id);
+                bool activeCell = !d.isFullSize() && abs(d.posX - gridVals[col]) <= 250 && abs(d.posY - gridVals[row]) <= 250;
+                U fillCol = activeCell ? op(ac, 36) : mix(surfRaised, surfRaisedHi, hv);
+                U brdCol = activeCell ? ac : mix(edge, edgeHi, hv);
+                c.box(cx, cy, cellW, cellH, 7.f, fillCol, brdCol, activeCell ? 1.4f : 1.f);
+                // Visual mini-monitor dot indicating exact anchor position inside cell
+                float dx = cx + 14.f + col * (cellW - 28.f) * 0.5f;
+                float dy = cy + 8.f + row * (cellH - 16.f) * 0.5f;
+                U dotCol = d.isFullSize() ? dim : (activeCell ? ac : mix(muted, fg, hv));
+                c.circle(dx, dy, activeCell ? 3.8f : 2.8f, dotCol);
+            }
+        }
+
+        // Action buttons: Center (120px) | Reset scene (152px — fits RU "Сбросить сцену" with zero ellipsis!)
+        c.btn(A_MUSIC_CENTER, ix, rightY + 320.f, 120.f, 34.f, tr(L"По центру", L"Center"), 0xe759, 0);
+        c.btn(A_MUSIC_RESET, ix + 128.f, rightY + 320.f, 152.f, 34.f, tr(L"Сбросить сцену", L"Reset scene"), 0xe72c, 0);
+        c.btn(A_MUSIC_DESK_MOVE, ix, rightY + 364.f, iw, 36.f, tr(L"На рабочем столе", L"Move on desktop"), 0xe7c2,
+              (appliedOnDesk && !d.isFullSize()) ? 4 : 0);
+
+        c.mono(fmt(L"%d × %d · %s", sw, sh, displays::label().c_str()),
+               ix, rightY + 412.f, iw, 20.f, 11.5f, dim, 1);
+    }
+
+    // Bottom footer: Cancel & Done
+    {
+        StaggerScope sg(c, 2);
+        c.box(float(CX), 582, float(CW), 58, 12, panel, edge);
+        wstring summary = fmt(tr(L"%s · %d%% размер · %d%% непрозрачность",
+                                 L"%s · %d%% size · %d%% opacity"),
+                              scene[m], d.sizePct, d.opacityPct);
+        c.tx(summary, float(CX + 20), 592, 500, 20, 13.f, fg, 1);
+        c.tx(tr(L"Изменения сохраняются после нажатия «Готово»",
+                L"Changes are saved when you click Done"),
+             float(CX + 20), 614, 500, 16, 11.5f, dim);
+
+        c.btn(A_MUSIC_CANCEL, float(CX + CW - 276), 592, 124, 38, tr(L"Отмена", L"Cancel"), 0, 0);
+        c.btn(A_MUSIC_DONE, float(CX + CW - 144), 592, 128, 38, tr(L"Применить", L"Apply"), 0xe73e, 1);
     }
 }
 
 void musicPage(C &c) {
+    if (musicEditor.open) {
+        musicEditorPage(c);
+        return;
+    }
     {
         StaggerScope sg(c, 0);
         c.day=false;
@@ -661,7 +891,7 @@ void musicPage(C &c) {
         c.tx(scene[p.mode], float(CX + 20), 120, 280, 28, 20, fg, 2);
 
         // Quiet audio source status badge
-        bool liveAudio = p.audio && sound.cap;
+        bool liveAudio = p.audio && sound.captureReady;
         c.box(float(CX + 20), 212, 148, 28, 6, 0xd8141415, edge);
         c.circle(float(CX + 34), 226, 3.f, paused ? dim : liveAudio ? positive : !p.audio ? ac : muted);
         c.tx(p.audio ? tr(L"Звук Windows", L"Windows sound") : tr(L"Демосигнал", L"Demo signal"), float(CX + 46), 212, 114, 28, 12, fg, 1);
@@ -678,7 +908,16 @@ void musicPage(C &c) {
             float xx = float(CX + (i % 4) * 208), yy = float(268 + (i / 4) * 44);
             c.btn(A_MODE + i, xx, yy, 200, 36, scene[i], 0, i == p.mode ? 4 : 0);
         }
-        c.btn(A_MUSIC_WALL, float(CX + 3 * 208), 356, 200, 36, tr(L"Сделать обоями", L"Set as wallpaper"), 0xe91b, 1);
+        c.btn(A_MUSIC_WALL, float(CX + 3 * 208), 356, 156, 36, tr(L"Показать на столе", L"Show on desktop"), 0xe91b, 1);
+        bool customPos = !p.musicLayout[clamp(p.mode, 0, MUSIC_SCENES - 1)].isDefault();
+        c.btn(A_MUSIC_EDIT, float(CX + 3 * 208 + 164), 356, 36, 36, L"", 0xe9e9, customPos ? 4 : 0);
+        if (c.hot(A_MUSIC_EDIT)) {
+            wstring tip = tr(L"Настроить на столе", L"Desktop layout");
+            float tw = max(124.f, ceilf(c.measureW(tip, 11.5f, FONT_UI_MED)) + 20.f);
+            float tx = float(CX + CW) - tw;
+            c.box(tx, 326, tw, 24, 6, bgSidebar, edgeHi);
+            c.tx(tip, tx, 326, tw, 24, 11.5f, fg, 1, 1);
+        }
     }
     {
         StaggerScope sg(c, 2);
@@ -774,7 +1013,7 @@ void bootPage(C &c) {
         c.btn(A_EARLY,CX,628,235,38,fast?tr(L"Вернуть обычный запуск",L"Use standard startup"):tr(L"Включить ранний запуск",L"Enable early startup"),0xe916,2);
         wstring msg=fast?tr(L"При входе через планировщик Windows",L"At sign-in via Task Scheduler"):
             tr(L"Ранний запуск требует разрешения планировщика Windows",L"Early startup requires Task Scheduler permission");
-        if(loginStart::mode==loginStart::Mode::anotherCopy) msg=tr(L"Автозапуск уже настроен для другой копии TetoDesk",L"Startup already points to another TetoDesk installation");
+        if(loginStart::mode==loginStart::Mode::anotherCopy) msg=tr(L"Привязан к другой копии — нажмите, чтобы перенести на эту версию",L"Points to another copy — click to switch startup to this version");
         if(loginStart::mode==loginStart::Mode::unavailable) msg=tr(L"Не удалось проверить автозапуск Windows",L"Could not check Windows startup");
         if(loginStart::mode==loginStart::Mode::both) msg=tr(L"Две записи запуска. Выберите один режим.",L"Two startup entries. Choose one mode.");
         c.tx(msg,CX+251,625,571,22,12.5f,muted);
@@ -874,7 +1113,7 @@ void systemPage(C &c) {
         c.tx(tr(L"Память ПК", L"System RAM"), sx + 20, 238, 110, 18, 12, dim);
         c.mono(fmt(tr(L"%.1f ГБ", L"%.1f GB"), load.total), sx + 130, 238, 114, 18, 12, muted, 2);
         c.tx(tr(L"Кадры", L"Frame rate"), sx + 20, 262, 110, 18, 12, dim);
-        c.mono(num(p.fps) + tr(L" к/с", L" fps"), sx + 130, 262, 114, 18, 12, fg, 2);
+        c.mono(num(displays::fps()) + tr(L" к/с", L" fps"), sx + 130, 262, 114, 18, 12, fg, 2);
     }
     {
         StaggerScope sg(c, 1);
@@ -885,7 +1124,7 @@ void systemPage(C &c) {
 
         c.box(float(CX), 392, float(CW), 64, 12, panel, edge);
         c.tx(tr(L"Частота кадров", L"Frame rate"), float(CX + 20), 392, 180, 64, 14, fg, 1);
-        c.btn(A_FPS, float(CX + 260), 406, 120, 36, num(p.fps) + tr(L" к/с", L" fps"), 0, 0);
+        c.btn(A_FPS, float(CX + 208), 406, 172, 36, p.fps == 0 ? tr(L"По монитору · ", L"Display · ") + num(displays::fps()) : num(displays::fps()) + tr(L" к/с", L" fps"), 0, 0);
         c.line(float(CX + 412), 406, float(CX + 412), 442, edge);
         c.tx(tr(L"Масштаб виджетов", L"Widget scale"), float(CX + 436), 392, 196, 64, 14, fg, 1);
         c.btn(A_SCALE, float(CX + CW - 140), 406, 120, 36, num(p.scale) + L"%", 0, 0);

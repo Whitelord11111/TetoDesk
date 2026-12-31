@@ -62,6 +62,7 @@ TrackSnapshot snapshot(const Playing &p) {
 }
 void trackMetadata(Playing &p, const wstring &source, const wstring &title, const wstring &artist) {
     p.sourceAumid = source;
+    if (p.sourceAumid.find_first_of(L"\t\r\n") != wstring::npos) p.sourceAumid.clear();
     p.source = source;
     auto slash = p.source.find_last_of(L"\\/");
     if (slash != wstring::npos) p.source.erase(0, slash + 1);
@@ -254,25 +255,30 @@ struct Index {
             i = end == string::npos ? raw.size() : end + 1;
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
-            vector<wstring> fields;
+            std::array<wstring, 5> fields{};
+            size_t count = 0;
+            bool extra = false;
             for (size_t start = 0;;) {
+                if (count == fields.size()) {
+                    extra = true;
+                    break;
+                }
                 auto tab = line.find('\t', start);
-                fields.push_back(utf16(line.substr(start, tab - start)));
+                fields[count++] = utf16(line.substr(start, tab - start));
                 if (tab == string::npos) break;
-                if (fields.size() >= 5) return false;
                 start = tab + 1;
             }
-            if (fields.size() != (marksOnly ? 2 : 5)) return false;
+            if (extra || count != (marksOnly ? 2 : 5)) continue;
             auto &number = fields[marksOnly ? 1 : 0];
             if (number.empty() || number.size() > 18 || number.find_first_not_of(L"0123456789") != wstring::npos)
-                return false;
+                continue;
             LL n = wcstoll(number.c_str(), nullptr, 10);
             if (marksOnly) {
-                if (n > 864000 || fields[0].empty()) return false;
+                if (n > 864000 || fields[0].empty()) continue;
                 setMark(fields[0], int(n), true);
             } else {
                 TrackSnapshot t{fields[1], fields[2], fields[3], fields[4], trackKey(fields[2], fields[1])};
-                if (!t || (!t.trackId.empty() && !spotifyId(t.trackId))) return false;
+                if (!t || (!t.trackId.empty() && !spotifyId(t.trackId))) continue;
                 if (favorites.emplace(t.key, Favorite{n, t}).second) recent.push_back(t.key);
             }
         }
@@ -283,7 +289,7 @@ struct Index {
         return true;
     }
     string playlist(int &resolved) const {
-        string out = "#EXTM3U\r\n";
+        string out = "\xEF\xBB\xBF#EXTM3U\r\n";
         resolved = 0;
         for (auto &key : recent) {
             auto &t = favorites.at(key).track;

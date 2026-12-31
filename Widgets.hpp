@@ -152,32 +152,82 @@ void face(C &c, float x, float y, float r) {
         }
 }
 
-void tasks(C &c, int x, int y, int w, int rows) {
+int computeExpandedNoteHeight(const wstring &txt, int cardW = widths[NOTES]) {
+    initFonts();
+    Bitmap scratch(1, 1, PixelFormat32bppPARGB);
+    Graphics g(&scratch);
+    g.SetPageUnit(UnitPixel);
+    Font f(FONT_UI, 13.5f, FontStyleRegular, UnitPixel);
+    StringFormat sf(StringFormat::GenericTypographic());
+    sf.SetFormatFlags(StringFormatFlagsNoFitBlackBox);
+    sf.SetTrimming(StringTrimmingNone);
+    RectF bounds;
+    float wrapW = max(120.f, float(cardW - 52));
+    if (!txt.empty())
+        g.MeasureString(txt.c_str(), int(txt.size()), &f, RectF(0, 0, wrapW, 2000.f), &sf, &bounds);
+    float textH = max(22.f, bounds.Height);
+    return clamp(178 + int(ceilf(textH * 1.12f)), 228, 420);
+}
+
+int notesCanvasHeight() {
+    return notesAnim::canvasHeight(heights[NOTES]);
+}
+
+int calCanvasHeight() {
+    return calAnim::canvasHeight(heights[CALENDAR]);
+}
+
+void tasks(C &c, int x, int y, int w, int rows, bool allowExpand = false, bool registerHits = true) {
     if (p.tasks.empty()) {
         c.tx(tr(L"Список задач пуст", L"No tasks yet"), x, y, w, 24, 13, muted, 1);
         c.tx(tr(L"Нажмите + чтобы добавить", L"Click + to add one"), x, y + 22, w, 20, 12, dim);
     }
-    auto sorted=agenda::order(p);
-    int first=agenda::firstTask<int(sorted.size())?agenda::firstTask:0;
-    for (int n=0;n<min(rows,int(sorted.size())-first);++n) {
-        int i=sorted[first+n];
-        float yy=y+28.f*n+14.f;
-        bool done=p.done & (1<<i), daily=p.daily & (1<<i);
-        c.hit(A_TODO+i,x-3.f,yy-13,w-50.f,26);
-        float hv=c.hoverT(A_TODO+i);
-        if(hv>.01f)c.box(x-4.f,yy-13,w+8.f,26,7,op(fg,int(18*hv)));
-        c.circle(x+8.f,yy,7,done?ac:0,done?ac:muted,1.3f);
-        if(done)c.ic(0xe73e,x+8.f,yy,9,0xffffffff);
-        c.tx(p.tasks[i],x+23.f,yy-12,w-77.f,24,13,done?dim:fg,done?0:1);
-        if(done)c.line(x+23.f,yy,x+23.f+min(w-78.f,c.measureW(p.tasks[i],13,FONT_UI_MED)),yy,dim);
-        auto control=[&](int id,int icon,float at,U color){
-            c.hit(id,at-13,yy-13,26,26);
-            float hover=c.hoverT(id);
-            if(hover>.01f)c.circle(at,yy,11,op(color,int(32*hover)));
-            c.ic(icon,at,yy,12,mix(color,fg,hover*.45f));
+    Ticks nowMs = now();
+    auto sorted = agenda::order(p);
+    int first = agenda::firstTask < int(sorted.size()) ? agenda::firstTask : 0;
+    float ctrlSpan = allowExpand ? 86.f : 65.f;
+    for (int n = 0; n < min(rows, int(sorted.size()) - first); ++n) {
+        int i = sorted[first + n];
+        float yy = y + 28.f * n + 14.f;
+        bool done = (p.done & (1 << i)) != 0, daily = (p.daily & (1 << i)) != 0;
+        float cp = notesAnim::copyPulse(i, nowMs);
+
+        if (registerHits) {
+            if (allowExpand) {
+                c.hit(A_TODO + i, x - 3.f, yy - 13.f, 24.f, 26.f);
+                c.hit(A_EXPAND_TASK + i, x + 21.f, yy - 13.f, max(20.f, float(w) - ctrlSpan - 20.f), 26.f);
+            } else {
+                c.hit(A_TODO + i, x - 3.f, yy - 13.f, max(20.f, float(w) - ctrlSpan + 2.f), 26.f);
+            }
+        }
+        float hv = max(c.hoverT(A_TODO + i), allowExpand ? c.hoverT(A_EXPAND_TASK + i) : 0.f);
+        if (cp > 0.01f) {
+            c.box(x - 4.f, yy - 13.f, float(w) + 8.f, 26.f, 7.f, op(0xff3ee08e, int(34 * cp)),
+                  op(0xff3ee08e, int(90 * cp)), 1.f);
+        } else if (hv > .01f) {
+            c.box(x - 4.f, yy - 13.f, float(w) + 8.f, 26.f, 7.f, op(fg, int(18 * hv)));
+        }
+        c.circle(x + 8.f, yy, 7, done ? ac : 0, done ? ac : muted, 1.3f);
+        if (done) c.ic(0xe73e, x + 8.f, yy, 9, 0xffffffff);
+        float textW = max(24.f, float(w) - ctrlSpan - 24.f);
+        c.tx(p.tasks[i], x + 23.f, yy - 12.f, textW, 24.f, 13.f, done ? dim : fg, done ? 0 : 1);
+        if (done) c.line(x + 23.f, yy, x + 23.f + min(textW - 1.f, c.measureW(p.tasks[i], 13, FONT_UI_MED)), yy, dim);
+
+        auto control = [&](int id, wchar_t icon, float at, U color, float pulse = 0.f) {
+            if (registerHits) c.hit(id, at - 10.f, yy - 13.f, 20.f, 26.f);
+            float hover = c.hoverT(id);
+            if (pulse > 0.01f) {
+                float ringR = 9.5f + 3.f * (1.f - pulse);
+                c.circle(at, yy, ringR, op(0xff3ee08e, int(46 * pulse)), op(0xff3ee08e, int(130 * pulse)), 1.f);
+            } else if (hover > .01f) {
+                c.circle(at, yy, 10.f, op(color, int(34 * hover)));
+            }
+            c.ic(icon, at, yy, 11.5f, pulse > 0.01f ? 0xff46e897 : mix(color, fg, hover * .45f));
         };
-        control(A_REPEAT_TASK+i,0xe8ee,x+w-39.f,daily?ac:dim);
-        control(A_DELETE_TASK+i,0xe711,x+w-12.f,done?0xffff5369:muted);
+        if (allowExpand) control(A_EXPAND_TASK + i, 0xe70d, x + float(w) - 70.f, muted);
+        control(A_COPY_TASK + i, cp > 0.01f ? 0xe73e : 0xe8c8, x + float(w) - 49.f, cp > 0.01f ? 0xff46e897 : muted, cp);
+        control(A_REPEAT_TASK + i, 0xe8ee, x + float(w) - 28.f, daily ? ac : dim);
+        control(A_DELETE_TASK + i, 0xe711, x + float(w) - 7.f, done ? 0xffff5369 : muted);
     }
 }
 
@@ -194,11 +244,16 @@ void globeSnow(C &c,bool demo){
 
 void widget(C &c, int kind, bool demo = false, bool staticGlobe = false) {
     c.scope = kind;
-    int w = widths[kind], h = heights[kind];
-    if (demo) glass(c, w, h, kind == FACE ? 18 : 16);
+    if (kind == NOTES) notesAnim::validate(int(p.tasks.size()));
+    int w = widths[kind];
+    int h = heights[kind];
+    float cardH = (kind == NOTES)    ? notesAnim::visualHeight(heights[NOTES])
+                : (kind == CALENDAR) ? calAnim::visualHeight(heights[CALENDAR])
+                                     : float(h);
+    if (demo) glass(c, float(w), cardH, kind == FACE ? 18 : 16);
     else {
         const float z=c.scale, pad=widgetInset(z)/z-1.f;
-        glassRect(c,pad,pad,ceilf(w*z)/z-2*pad,ceilf(h*z)/z-2*pad,kind==FACE?18:16);
+        glassRect(c,pad,pad,ceilf(w*z)/z-2*pad,ceilf(cardH*z)/z-2*pad,kind==FACE?18:16);
     }
     SYSTEMTIME tm = today();
     switch (kind) {
@@ -389,28 +444,219 @@ void widget(C &c, int kind, bool demo = false, bool staticGlobe = false) {
         break;
     }
     case CALENDAR: {
-        auto current=tm;
-        auto month=demo || !agenda::month.wYear ? agenda::offset(tm,0):agenda::month;
-        c.hit(A_TODAY,10,8,168,34);
-        c.tx(dateStr(month,L"MMMM yyyy"),16,10,w-90.f,28,15,fg,1);
-        miniBtn(c,A_MONTH_BACK,w-56.f,24,0xe76b,false,12);
-        miniBtn(c,A_MONTH_NEXT,w-22.f,24,0xe76c,false,12);
-        c.line(16,44,w-16.f,44,edge);
-        int d=(month.wDayOfWeek+6)%7;
-        const wchar_t *wd[] = {tr(L"Пн", L"Mo"), tr(L"Вт", L"Tu"), tr(L"Ср", L"We"), tr(L"Чт", L"Th"), tr(L"Пт", L"Fr"), tr(L"Сб", L"Sa"), tr(L"Вс", L"Su")};
-        for (int i = 0; i < 7; i++)
-            c.tx(wd[i], 16 + i * 32.f, 49, 32, 20, 11.5f, i>=5?0xffff99a8:muted, 0, 1);
-        for (int i = 1; i <= agenda::days(month); i++) {
-            int cell = d + i - 1;
-            float cx = 16.f + (cell % 7) * 32.f, cy = 76.f + (cell / 7) * 28.f;
-            bool td=i==current.wDay && month.wYear==current.wYear && month.wMonth==current.wMonth;
-            int id=A_DAY+i;
-            c.hit(id,cx,cy-2,32,28);
-            if(td)c.circle(cx+16,cy+10,12,ac);
-            else if(c.hoverT(id)>.01f)c.circle(cx+16,cy+10,12,op(ac,int(c.hoverT(id)*70)));
-            c.mono(num(i),cx,cy-2,32,24,12,td?0xffffffff:cell%7>=5?0xffff99a8:fg,1);
-            if(!demo && !agenda::notes[i].empty())c.circle(cx+16,cy+21,2.1f,td?fg:ac);
+        auto current = tm;
+        auto month = demo || !agenda::month.wYear ? agenda::offset(tm, 0) : agenda::month;
+        float tDraw = demo ? 0.f : clamp(calAnim::drawerT, 0.f, 1.f);
+        if (demo && calAnim::activeDay > 0) tDraw = clamp(calAnim::drawerT, 0.f, 1.f);
+        float easeD = calAnim::easeOutCubic(tDraw);
+        float gridAlpha = clamp(1.f - tDraw * 1.65f, 0.f, 1.f);
+        float drawerAlpha = clamp((tDraw - 0.14f) / 0.86f, 0.f, 1.f);
+
+        auto clipSt = c.g.Save();
+        GraphicsPath clipCard;
+        roundPath(clipCard, 1.f, 1.f, float(w) - 2.f, cardH - 2.f, 15.f);
+        c.g.SetClip(&clipCard, CombineModeIntersect);
+
+        // Layer 1: Month grid
+        if (gridAlpha > 0.01f) {
+            float prevA = c.alpha;
+            c.alpha = prevA * gridAlpha;
+            auto gSt = c.g.Save();
+            c.g.TranslateTransform(-14.f * easeD, 0.f);
+            bool gridHits = tDraw < 0.35f;
+            if (gridHits) c.hit(A_TODAY, 10, 8, 168, 34);
+            c.tx(dateStr(month, L"MMMM yyyy"), 16, 10, w - 90.f, 28, 15, fg, 1);
+            if (gridHits) {
+                miniBtn(c, A_MONTH_BACK, w - 56.f, 24, 0xe76b, false, 12);
+                miniBtn(c, A_MONTH_NEXT, w - 22.f, 24, 0xe76c, false, 12);
+            }
+            c.line(16, 44, w - 16.f, 44, edge);
+            int d = (month.wDayOfWeek + 6) % 7;
+            const wchar_t *wd[] = {tr(L"Пн", L"Mo"), tr(L"Вт", L"Tu"), tr(L"Ср", L"We"), tr(L"Чт", L"Th"),
+                                   tr(L"Пт", L"Fr"), tr(L"Сб", L"Sa"), tr(L"Вс", L"Su")};
+            for (int i = 0; i < 7; i++)
+                c.tx(wd[i], 16 + i * 32.f, 49, 32, 20, 11.5f, i >= 5 ? 0xffff99a8 : muted, 0, 1);
+            for (int i = 1; i <= agenda::days(month); i++) {
+                int cell = d + i - 1;
+                float cx = 16.f + (cell % 7) * 32.f, cy = 76.f + (cell / 7) * 28.f;
+                bool td = i == current.wDay && month.wYear == current.wYear && month.wMonth == current.wMonth;
+                int id = A_DAY + i;
+                if (gridHits) c.hit(id, cx, cy - 2, 32, 28);
+                if (td) c.circle(cx + 16, cy + 10, 12, ac);
+                else if (c.hoverT(id) > .01f) c.circle(cx + 16, cy + 10, 12, op(ac, int(c.hoverT(id) * 70)));
+                c.mono(num(i), cx, cy - 2, 32, 24, 12, td ? 0xffffffff : cell % 7 >= 5 ? 0xffff99a8 : fg, 1);
+                if (!demo || !agenda::notes[i].empty()) {
+                    int cnt = int(agenda::dayList(i).size());
+                    if (cnt == 1) {
+                        c.circle(cx + 16.f, cy + 21.f, 2.1f, td ? fg : ac);
+                    } else if (cnt == 2) {
+                        c.circle(cx + 13.f, cy + 21.f, 1.9f, td ? fg : ac);
+                        c.circle(cx + 19.f, cy + 21.f, 1.9f, td ? fg : ac);
+                    } else if (cnt >= 3) {
+                        c.circle(cx + 10.5f, cy + 21.f, 1.75f, td ? fg : ac);
+                        c.circle(cx + 16.f, cy + 21.f, 1.75f, td ? fg : ac);
+                        c.circle(cx + 21.5f, cy + 21.f, 1.75f, td ? fg : ac);
+                    }
+                }
+            }
+            c.g.Restore(gSt);
+            c.alpha = prevA;
         }
+
+        // Layer 2: Animated Day Notes Drawer (multi-note list + full single-note view)
+        if (drawerAlpha > 0.01f && calAnim::renderDay >= 1 && calAnim::renderDay <= 31) {
+            int day = calAnim::renderDay;
+            auto list = agenda::dayList(day);
+            int total = int(list.size());
+            SYSTEMTIME dt = calAnim::activeDate.wYear ? calAnim::activeDate : month;
+            dt.wDay = WORD(day);
+            wstring dayTitle = dateStr(dt, L"d MMMM");
+
+            float tNote = clamp(calAnim::noteT, 0.f, 1.f);
+            float easeN = calAnim::easeOutCubic(tNote);
+            bool hasSingle = calAnim::renderNoteIdx >= 0 && calAnim::renderNoteIdx < total;
+            if (!hasSingle) tNote = easeN = 0.f;
+            float listA = clamp(1.f - tNote * 1.7f, 0.f, 1.f);
+            float singleA = hasSingle ? clamp((tNote - 0.14f) / 0.86f, 0.f, 1.f) : 0.f;
+
+            float prevA = c.alpha;
+            c.alpha = prevA * drawerAlpha;
+            auto dSt = c.g.Save();
+            c.g.TranslateTransform(14.f * (1.f - easeD), 0.f);
+            bool drawerHits = tDraw >= 0.35f;
+            Ticks nowMs = now();
+
+            // Sub-view 2A: Day Notes List
+            if (listA > 0.01f) {
+                float pA = c.alpha;
+                c.alpha = pA * listA;
+                bool lh = drawerHits && tNote < 0.35f;
+                if (lh) miniBtn(c, A_CAL_BACK, 24.f, 24.f, 0xe76b, false, 12);
+                c.tx(dayTitle, 42.f, 10.f, 134.f, 28.f, 14.5f, fg, 1);
+                if (total > 0) {
+                    c.box(178.f, 15.f, 24.f, 18.f, 6.f, op(ac, 36), op(ac, 80));
+                    c.mono(num(total), 178.f, 15.f, 24.f, 18.f, 11.f, fg, 1);
+                }
+                if (lh && total < agenda::MAX_DAY_NOTES)
+                    miniBtn(c, A_CAL_ADD, w - 24.f, 24.f, 0xe710, false, 13);
+                c.line(16.f, 44.f, w - 16.f, 44.f, edge);
+
+                auto ls = c.g.Save();
+                c.g.TranslateTransform(0.f, -8.f * easeN);
+                if (total == 0) {
+                    c.ic(0xe787, w * 0.5f, 100.f, 24.f, dim);
+                    c.tx(tr(L"Нет заметок на эту дату", L"No notes for this date"),
+                         16.f, 124.f, w - 32.f, 22.f, 12.5f, muted, 0, 1);
+                    if (lh)
+                        c.btn(A_CAL_ADD, 30.f, 158.f, w - 60.f, 34.f,
+                              tr(L"Добавить заметку", L"Add note"), 0xe710, 1);
+                } else {
+                    int first = calAnim::pageFirst < total ? calAnim::pageFirst : 0;
+                    for (int row = 0; row < min(4, total - first); ++row) {
+                        int idx = first + row;
+                        float ry = 52.f + row * 39.f;
+                        float cp = calAnim::copyPulse(idx, nowMs);
+                        if (lh) c.hit(A_CAL_EXPAND + idx, 12.f, ry, w - 88.f, 34.f);
+                        float hv = c.hoverT(A_CAL_EXPAND + idx);
+                        U rowBg = cp > 0.01f ? op(0xff3ee08e, int(36 * cp)) : op(surfRaised, int(190 + 35 * hv));
+                        U rowBr = cp > 0.01f ? op(0xff46e897, int(130 * cp)) : (hv > 0.01f ? edgeHi : edge);
+                        c.box(12.f, ry, w - 24.f, 34.f, 9.f, rowBg, rowBr, 1.f);
+                        c.circle(23.f, ry + 17.f, 2.7f, cp > 0.01f ? 0xff46e897 : ac);
+                        c.tx(list[idx], 32.f, ry, w - 108.f, 34.f, 12.5f, fg, 1);
+
+                        auto ctrl = [&](int id, wchar_t ico, float cx0, U col, float pulse = 0.f) {
+                            if (lh) c.hit(id, cx0 - 10.f, ry + 3.f, 20.f, 28.f);
+                            float hvt = c.hoverT(id);
+                            if (pulse > 0.01f) {
+                                float rr = 9.f + 2.5f * (1.f - pulse);
+                                c.circle(cx0, ry + 17.f, rr, op(0xff3ee08e, int(46 * pulse)),
+                                         op(0xff3ee08e, int(130 * pulse)), 1.f);
+                            } else if (hvt > 0.01f) {
+                                c.circle(cx0, ry + 17.f, 9.5f, op(col, int(36 * hvt)));
+                            }
+                            c.ic(ico, cx0, ry + 17.f, 11.f, pulse > 0.01f ? 0xff46e897 : mix(col, fg, hvt * 0.45f));
+                        };
+                        ctrl(A_CAL_EXPAND + idx, 0xe70d, float(w) - 65.f, muted);
+                        ctrl(A_CAL_COPY + idx, cp > 0.01f ? 0xe73e : 0xe8c8, float(w) - 44.f,
+                             cp > 0.01f ? 0xff46e897 : muted, cp);
+                        ctrl(A_CAL_DEL + idx, 0xe711, float(w) - 23.f, 0xffff5369);
+                    }
+
+                    // Bottom bar: Add note + pagination when >4 notes
+                    float fy = float(h) - 38.f;
+                    if (total < agenda::MAX_DAY_NOTES && lh) {
+                        float addW = total > 4 ? float(w) - 116.f : float(w) - 28.f;
+                        c.btn(A_CAL_ADD, 14.f, fy, addW, 26.f, tr(L"Добавить ещё", L"Add note"), 0xe710, 0);
+                    } else if (total >= agenda::MAX_DAY_NOTES) {
+                        c.tx(tr(L"Максимум 8 заметок", L"Max 8 notes"), 16.f, fy, 134.f, 26.f, 11.5f, dim);
+                    }
+                    if (total > 4 && lh) {
+                        c.btn(A_CAL_PAGE, float(w) - 96.f, fy, 82.f, 26.f,
+                              calAnim::pageFirst ? tr(L"Назад", L"Back") : tr(L"Ещё", L"More"), 0, 0);
+                    }
+                }
+                c.g.Restore(ls);
+                c.alpha = pA;
+            }
+
+            // Sub-view 2B: Full Expanded Single Calendar Note
+            if (singleA > 0.01f && hasSingle) {
+                int idx = calAnim::renderNoteIdx;
+                float cp = calAnim::copyPulse(idx, nowMs);
+                float slideY = 14.f * (1.f - easeN);
+                float pA = c.alpha;
+                c.alpha = pA * singleA;
+                bool sh = drawerHits && tNote >= 0.35f;
+
+                if (sh) miniBtn(c, A_CAL_NOTE_BACK, 24.f, 24.f, 0xe76b, false, 12);
+                c.tx(dayTitle, 42.f, 10.f, 108.f, 28.f, 14.f, fg, 1);
+                auto d2 = [](int v) { return (v < 10 ? L"0" : L"") + num(v); };
+                c.mono(d2(idx + 1) + L"/" + d2(total), 146.f, 14.f, 44.f, 20.f, 11.f, dim);
+                if (sh) {
+                    miniBtn(c, A_CAL_EDIT + idx, float(w) - 52.f, 24.f, 0xe70f, false, 12);
+                    miniBtn(c, A_CAL_DEL + idx, float(w) - 22.f, 24.f, 0xe711, false, 12);
+                }
+
+                float cx0 = 12.f, cy0 = 44.f + slideY, cw0 = float(w) - 24.f, ch0 = max(140.f, cardH - 56.f - slideY);
+                U cardBorder = cp > 0.01f ? mix(edgeHi, 0xff46e897, cp * 0.85f) : edgeHi;
+                c.box(cx0, cy0, cw0, ch0, 12.f, op(surfRaised, 224), cardBorder, cp > 0.01f ? 1.4f : 1.f);
+                c.hairlineTop(cx0, cy0, cw0, 12.f, cp > 0.01f ? op(0xff46e897, int(145 * cp)) : op(ac, 120));
+
+                // Full wrapped multi-line note text (zero ellipsis truncation)
+                float textH = max(40.f, ch0 - 58.f);
+                c.txWrap(list[idx], cx0 + 12.f, cy0 + 12.f, cw0 - 24.f, textH, 13.5f, fg, 0);
+
+                // Bottom action bar: Copy + Back to day list
+                float btnA = clamp((tNote - 0.25f) / 0.75f, 0.f, 1.f);
+                if (btnA > 0.01f) {
+                    float sa = c.alpha;
+                    c.alpha = sa * btnA;
+                    float by = cy0 + ch0 - 38.f;
+                    float backW = 82.f;
+                    float copyW = cw0 - backW - 26.f;
+                    if (cp > 0.01f) {
+                        if (sh) c.hit(A_CAL_COPY + idx, cx0 + 10.f, by, copyW, 28.f);
+                        U fillCol = mix(0xff238e5c, 0xff34c77b, cp);
+                        c.box(cx0 + 10.f, by, copyW, 28.f, 8.f, fillCol, op(0xff7ff5b5, int(140 * cp)), 1.f);
+                        c.ic(0xe73e, cx0 + 25.f, by + 14.f, 12.f, 0xffffffff);
+                        c.tx(tr(L"Скопировано", L"Copied"), cx0 + 36.f, by, copyW - 40.f, 28.f, 11.5f, 0xffffffff, 1);
+                    } else if (sh) {
+                        c.btn(A_CAL_COPY + idx, cx0 + 10.f, by, copyW, 28.f,
+                              tr(L"Копировать", L"Copy"), 0xe8c8, 1);
+                    }
+                    if (sh)
+                        c.btn(A_CAL_NOTE_BACK, cx0 + cw0 - backW - 10.f, by, backW, 28.f,
+                              tr(L"Назад", L"Back"), 0xe70e, 0);
+                    c.alpha = sa;
+                }
+                c.alpha = pA;
+            }
+
+            c.g.Restore(dSt);
+            c.alpha = prevA;
+        }
+
+        c.g.Restore(clipSt);
         break;
     }
     case GLOBE: {
@@ -455,15 +701,132 @@ void widget(C &c, int kind, bool demo = false, bool staticGlobe = false) {
         c.btn(A_RESET_TIME, 186, 86, 38, 32, L"", 0xe72c, 0);
         break;
     }
-    case NOTES:
-        c.tx(tr(L"Задачи", L"Tasks"),16,12,96,26,15,fg,1);
-        c.btn(A_NEW_DAILY,w-158.f,12,114,26,tr(L"Ежедневно",L"Daily"),0xe8ee,0);
-        miniBtn(c, A_NEW_TASK, w - 24.f, 25.f, 0xe710, false, 14);
-        tasks(c, 16, 44, w - 32, 4);
-        c.tx(tr(L"Повтор по дням",L"Repeat daily"),35,h-23.f,134,17,11,muted);
-        c.ic(0xe8ee,22,h-14.f,11,ac);
-        if(p.tasks.size()>4)c.btn(A_TASK_PAGE,w-92.f,h-26.f,80,23,agenda::firstTask?tr(L"Назад",L"Back"):tr(L"Ещё",L"More"),0,0);
+    case NOTES: {
+        float tExp = clamp(notesAnim::expandT, 0.f, 1.f);
+        float ease = notesAnim::easeOutCubic(tExp);
+        bool hasCard = notesAnim::renderIdx >= 0 && notesAnim::renderIdx < int(p.tasks.size());
+        if (!hasCard) tExp = ease = 0.f;
+        float listAlpha = clamp(1.f - tExp * 1.7f, 0.f, 1.f);
+        float cardAlpha = hasCard ? clamp((tExp - 0.12f) / 0.88f, 0.f, 1.f) : 0.f;
+
+        auto clipSt = c.g.Save();
+        GraphicsPath clipCard;
+        roundPath(clipCard, 1.f, 1.f, float(w) - 2.f, cardH - 2.f, 15.f);
+        c.g.SetClip(&clipCard, CombineModeIntersect);
+
+        // Header smoothly crossfades between compact Tasks bar and expanded Note bar
+        if (listAlpha > 0.01f) {
+            float prevA = c.alpha;
+            c.alpha = prevA * listAlpha;
+            c.tx(tr(L"Задачи", L"Tasks"), 16, 12, 96, 26, 15, fg, 1);
+            if (tExp < 0.35f) {
+                c.btn(A_NEW_DAILY, w - 158.f, 12, 114, 26, tr(L"Ежедневно", L"Daily"), 0xe8ee, 0);
+                miniBtn(c, A_NEW_TASK, w - 24.f, 25.f, 0xe710, false, 14);
+            }
+            auto listSt = c.g.Save();
+            c.g.TranslateTransform(0.f, -10.f * ease);
+            tasks(c, 16, 44, w - 32, 4, true, tExp < 0.35f);
+            c.tx(tr(L"Повтор по дням", L"Repeat daily"), 35, float(h) - 23.f, 134, 17, 11, muted);
+            c.ic(0xe8ee, 22, float(h) - 14.f, 11, ac);
+            if (p.tasks.size() > 4 && tExp < 0.35f)
+                c.btn(A_TASK_PAGE, w - 92.f, float(h) - 26.f, 80, 23,
+                      agenda::firstTask ? tr(L"Назад", L"Back") : tr(L"Ещё", L"More"), 0, 0);
+            c.g.Restore(listSt);
+            c.alpha = prevA;
+        }
+
+        if (cardAlpha > 0.01f && hasCard) {
+            int idx = notesAnim::renderIdx;
+            bool done = (p.done & (1 << idx)) != 0;
+            bool daily = (p.daily & (1 << idx)) != 0;
+            float cp = notesAnim::copyPulse(idx, now());
+            float slideY = 14.f * (1.f - ease);
+            float prevA = c.alpha;
+            c.alpha = prevA * cardAlpha;
+
+            // Expanded header with note counter & collapse button
+            c.tx(tr(L"Заметка", L"Note"), 16, 12, 92, 26, 15, fg, 1);
+            auto d2 = [](int v) { return (v < 10 ? L"0" : L"") + num(v); };
+            c.mono(d2(idx + 1) + L" / " + d2(int(p.tasks.size())), 96, 15, 64, 20, 11.5f, dim);
+            if (tExp >= 0.35f) {
+                miniBtn(c, A_COLLAPSE_TASK, w - 24.f, 25.f, 0xe70e, false, 12);
+            }
+
+            // Elevated inner full-note card
+            float cx = 14.f, cy = 44.f + slideY, cw = float(w) - 28.f, ch = max(120.f, cardH - 58.f - slideY);
+            U cardBorder = cp > 0.01f ? mix(edgeHi, 0xff46e897, cp * 0.85f) : edgeHi;
+            c.box(cx, cy, cw, ch, 12.f, op(surfRaised, 224), cardBorder, cp > 0.01f ? 1.4f : 1.f);
+            c.hairlineTop(cx, cy, cw, 12.f, cp > 0.01f ? op(0xff46e897, int(145 * cp)) : op(ac, 120));
+
+            // Status + Daily pills + quick delete inside card top
+            bool hitsOn = tExp >= 0.35f;
+            float py = cy + 10.f;
+            float stW = 92.f;
+            if (hitsOn) c.hit(A_TODO + idx, cx + 10.f, py, stW, 24.f);
+            float stHv = c.hoverT(A_TODO + idx);
+            U stCol = done ? 0xff46e897 : ac;
+            c.box(cx + 10.f, py, stW, 24.f, 8.f, op(stCol, int(26 + 22 * stHv)), op(stCol, int(72 + 40 * stHv)));
+            c.circle(cx + 21.f, py + 12.f, 3.2f, stCol);
+            c.tx(done ? tr(L"Готово", L"Done") : tr(L"Активна", L"Active"), cx + 29.f, py, stW - 34.f, 24.f, 11.5f, fg, 1);
+
+            float dyW = 96.f;
+            if (hitsOn) c.hit(A_REPEAT_TASK + idx, cx + 108.f, py, dyW, 24.f);
+            float dyHv = c.hoverT(A_REPEAT_TASK + idx);
+            c.box(cx + 108.f, py, dyW, 24.f, 8.f,
+                  daily ? op(ac, int(28 + 20 * dyHv)) : op(fg, int(10 + 14 * dyHv)),
+                  daily ? op(ac, 90) : edge);
+            c.ic(0xe8ee, cx + 121.f, py + 12.f, 10.5f, daily ? ac : muted);
+            c.tx(tr(L"Ежедневно", L"Daily"), cx + 131.f, py, dyW - 26.f, 24.f, 11.f, daily ? fg : muted, daily ? 1 : 0);
+
+            if (hitsOn) {
+                float delX = cx + cw - 18.f, delY = py + 12.f;
+                c.hit(A_DELETE_TASK + idx, delX - 12.f, py, 24.f, 24.f);
+                float dhv = c.hoverT(A_DELETE_TASK + idx);
+                if (dhv > 0.01f) c.circle(delX, delY, 10.f, op(0xffff5369, int(40 * dhv)));
+                c.ic(0xe711, delX, delY, 11.f, mix(muted, 0xffff5369, dhv));
+            }
+
+            c.line(cx + 12.f, py + 32.f, cx + cw - 12.f, py + 32.f, edge);
+
+            // Full wrapped note text (zero ellipsis truncation)
+            float textY = py + 40.f;
+            float textH = max(24.f, (cy + ch - 46.f) - textY);
+            c.txWrap(p.tasks[idx], cx + 12.f, textY, cw - 24.f, textH, 13.5f, done ? muted : fg, 0);
+
+            // Bottom action bar with staggered entrance
+            float btnAlpha = clamp((tExp - 0.28f) / 0.72f, 0.f, 1.f);
+            if (btnAlpha > 0.01f) {
+                float saveA = c.alpha;
+                c.alpha = saveA * btnAlpha;
+                float by = cy + ch - 38.f;
+                float lessW = 96.f;
+                float copyW = cw - lessW - 26.f;
+                if (cp > 0.01f) {
+                    if (hitsOn) c.hit(A_COPY_TASK + idx, cx + 10.f, by, copyW, 28.f);
+                    U fillCol = mix(0xff238e5c, 0xff34c77b, cp);
+                    c.box(cx + 10.f, by, copyW, 28.f, 8.f, fillCol, op(0xff7ff5b5, int(140 * cp)), 1.f);
+                    c.ic(0xe73e, cx + 25.f, by + 14.f, 12.f, 0xffffffff);
+                    c.tx(tr(L"Скопировано", L"Copied"), cx + 36.f, by, copyW - 40.f, 28.f, 12.f, 0xffffffff, 1);
+                } else {
+                    if (hitsOn)
+                        c.btn(A_COPY_TASK + idx, cx + 10.f, by, copyW, 28.f,
+                              tr(L"Копировать", L"Copy"), 0xe8c8, 1);
+                    else {
+                        c.box(cx + 10.f, by, copyW, 28.f, 8.f, fg, 0);
+                        c.tx(tr(L"Копировать", L"Copy"), cx + 10.f, by, copyW, 28.f, 12.f, 0xff0d0e13, 1, 1);
+                    }
+                }
+                if (hitsOn)
+                    c.btn(A_COLLAPSE_TASK, cx + cw - lessW - 10.f, by, lessW, 28.f,
+                          tr(L"Свернуть", L"Less"), 0xe70e, 0);
+                c.alpha = saveA;
+            }
+            c.alpha = prevA;
+        }
+
+        c.g.Restore(clipSt);
         break;
+    }
     }
 }
 
@@ -549,6 +912,7 @@ DockLayout makeDockLayout(const vector<DockApp> &fixed, const vector<DockApp> &r
 bool dockBarFill = false;
 float trayBarBtnX = 0.f, trayBarBtnTopY = 0.f;
 float trayRailBtnX = 0.f, trayRailBtnTopY = 0.f;
+float overflowBtnX = 0.f, overflowBtnTopY = 0.f;
 
 void layoutDock(const vector<DockApp> *oldPins = nullptr, const vector<DockApp> *oldOpen = nullptr,
                 bool forceBarLayout = false) {
@@ -615,9 +979,9 @@ void drawAppIcon(C &c, const DockIcon *icon, float x, float y, float size, float
     if (!p.pixel || !icon->dots) color = 1;
     float l = x - size * .5f, t = y - size * .5f;
     if (color < .97f)
-        c.img(icon->dots.get(), l, t, size, size, 0, .5f, .5f, 1.f - color, true);
+        c.img(icon->dots.get(), l, t, size, size, 0, .5f, .5f, 1.f - color, false);
     if (color > .03f)
-        c.img(icon->img.get(), l, t, size, size, 0, .5f, .5f, color, true);
+        c.img(icon->img.get(), l, t, size, size, 0, .5f, .5f, color, false);
 }
 
 inline wstring ruWindowCount(int n) {
@@ -850,6 +1214,7 @@ struct WinPeekWindow {
         visible = false;
         animating = false;
         appKey.clear();
+        app = {};
         btns = Buttons{};
         if (hwnd && IsWindow(hwnd)) {
             KillTimer(hwnd, 1);
@@ -874,6 +1239,289 @@ struct WinPeekWindow {
 };
 
 inline WinPeekWindow winPeek;
+
+// Custom Smoked-Obsidian / Frosted-Paper Dock Overflow HUD (`...` button replacement).
+struct DockOverflowMetrics {
+    static constexpr int W = 310;
+    static constexpr int HEADER_H = 44;
+    static constexpr int ROW_H = 44;
+    static constexpr int ROW_GAP = 4;
+    static constexpr int FOOTER_H = 28;
+    static constexpr int PAD = 10;
+    static constexpr int MAX_VISIBLE = 7;
+
+    static int height(int count) {
+        int shown = max(1, min(count, MAX_VISIBLE));
+        return HEADER_H + 8 + shown * ROW_H + max(0, shown - 1) * ROW_GAP + 8 + FOOTER_H;
+    }
+};
+
+inline void paintDockOverflow(C &c, const vector<DockApp> &apps, int scroll, int w, int h, int hotId, float anim = 1.f) {
+    const bool light = p.light != 0;
+    float prevA = c.alpha;
+    c.alpha = clamp(anim, 0.f, 1.f);
+    c.day = light;
+
+    // Explicit obsidian dark / frosted paper background (bypasses c.day inversion)
+    {
+        bool prevDay = c.day;
+        c.day = false;
+        int a = clamp(int(p.opacity * 2.48f), 228, 252);
+        U topC = light ? op(0xfffdfdfe, min(a + 4, 253)) : op(0xff161820, min(a + 6, 252));
+        U botC = light ? op(0xfff1f3f8, a) : op(0xff0b0c10, a);
+        U borderC = light ? 0x24000000 : 0x34ffffff;
+        c.fade(1.f, 1.f, float(w - 2), float(h - 2), 16.f, topC, botC, true);
+        c.box(1.f, 1.f, float(w - 2), float(h - 2), 16.f, 0, borderC, 1.f);
+        c.hairlineTop(1.f, 1.f, float(w - 2), 16.f, light ? 0xb8ffffff : 0x2effffff);
+        c.day = prevDay;
+    }
+
+    // Header: crimson `...` icon badge + title + app count pill
+    c.box(12.f, 10.f, 24.f, 24.f, 7.f, op(ac, light ? 26 : 36), op(ac, light ? 64 : 110));
+    c.ic(0xe712, 24.f, 22.f, 13.f, ac);
+    c.tx(tr(L"Ещё приложения", L"More apps"), 44.f, 10.f, float(w - 94), 24.f, 13.5f, fg, 1);
+
+    int total = int(apps.size());
+    wstring badgeTxt = num(total);
+    float bw = max(28.f, ceilf(c.measureW(badgeTxt, 11.f, FONT_MONO)) + 14.f);
+    c.box(float(w) - bw - 12.f, 12.f, bw, 20.f, 7.f, op(ac, light ? 26 : 36), op(ac, light ? 72 : 120));
+    c.mono(badgeTxt, float(w) - bw - 12.f, 12.f, bw, 20.f, 11.f, fg, 1);
+
+    {
+        bool prevDay = c.day;
+        c.day = false;
+        c.line(12.f, float(DockOverflowMetrics::HEADER_H), float(w - 12), float(DockOverflowMetrics::HEADER_H),
+               light ? 0x1c000000 : 0x18ffffff, 1.f);
+        c.day = prevDay;
+    }
+
+    // Body: scrollable rows with real 24x24 app icons, status subtitles, and hover close button
+    int maxStart = max(0, total - DockOverflowMetrics::MAX_VISIBLE);
+    int first = clamp(scroll, 0, maxStart);
+    int shown = min(total - first, DockOverflowMetrics::MAX_VISIBLE);
+    bool hasScroll = total > DockOverflowMetrics::MAX_VISIBLE;
+    float rw = float(w - DockOverflowMetrics::PAD * 2 - (hasScroll ? 8 : 0));
+    float y = float(DockOverflowMetrics::HEADER_H + 8);
+
+    for (int r = 0; r < shown; ++r) {
+        int idx = first + r;
+        if (idx >= total) break;
+        const auto &app = apps[idx];
+        int rowId = A_OV_APP + r;
+        int closeId = A_OV_CLOSE + r;
+        float rx = float(DockOverflowMetrics::PAD);
+        float rh = float(DockOverflowMetrics::ROW_H);
+        bool running = !app.windows.empty();
+        bool isFg = app.foreground != nullptr;
+        bool isPin = app.pin >= 0;
+
+        float closeX = rx + rw - 30.f;
+        float closeY = y + (rh - 24.f) * .5f;
+        c.hit(rowId, rx, y, running ? (rw - 34.f) : rw, rh);
+        if (running) c.hit(closeId, closeX, closeY, 24.f, 24.f);
+
+        bool rowHot = (hotId == rowId || hotId == closeId);
+        bool closeHot = (hotId == closeId);
+
+        if (rowHot) c.radialGlow(rx + rw * .45f, y + rh * .5f, rw * .42f, op(ac, light ? 20 : 28));
+        {
+            bool prevDay = c.day;
+            c.day = false;
+            U fill = light ? (rowHot ? 0xffebedf4 : (isFg ? 0xfff5f0f2 : 0xfff7f8fb))
+                           : (rowHot ? 0x24ffffff : (isFg ? 0x16ffffff : 0x0bffffff));
+            U border = light ? (rowHot ? 0x30000000 : (isFg ? op(ac, 110) : 0x14000000))
+                             : (rowHot ? 0x3cffffff : (isFg ? op(ac, 125) : 0x12ffffff));
+            c.box(rx, y, rw, rh, 10.f, fill, border);
+            if (running) c.box(rx + 4.f, y + 11.f, 3.f, rh - 22.f, 1.5f, isFg ? ac : (light ? 0x60000000 : 0x70ffffff));
+            // Soft rounded icon well
+            U wellFill = light ? 0xffffffff : 0x16ffffff;
+            U wellBorder = light ? 0x18000000 : 0x1effffff;
+            c.box(rx + 12.f, y + 6.f, 32.f, 32.f, 9.f, wellFill, wellBorder);
+            c.day = prevDay;
+        }
+
+        if (app.icon && app.icon->img)
+            c.img(app.icon->img.get(), rx + 16.f, y + 10.f, 24.f, 24.f);
+        else
+            c.ic(0xe8a5, rx + 28.f, y + 22.f, 16.f, muted);
+
+        float textX = rx + 52.f;
+        float textW = rw - (running ? 88.f : 62.f);
+        wstring title = app.name.empty() ? tr(L"Приложение", L"Application") : app.name;
+        c.tx(title, textX, y + 5.f, textW, 18.f, 12.5f, fg, 1);
+
+        wstring sub;
+        if (running) {
+            int wn = int(app.windows.size());
+            sub = wn > 1 ? ruWindowCount(wn) : (isFg ? tr(L"Активное окно", L"Active window") : tr(L"Запущено", L"Running"));
+            if (isPin) sub += tr(L" · закреплено", L" · pinned");
+        } else {
+            sub = tr(L"Закреплено в доке", L"Pinned shortcut");
+        }
+        c.tx(sub, textX, y + 23.f, textW, 15.f, 10.5f, isFg ? ac : muted);
+
+        if (running && (rowHot || closeHot)) {
+            if (closeHot) c.box(closeX, closeY, 24.f, 24.f, 7.f, op(ac, 68), op(ac, 170));
+            else c.box(closeX, closeY, 24.f, 24.f, 7.f, light ? 0x14000000 : 0x18ffffff, 0);
+            c.ic(0xe8bb, closeX + 12.f, closeY + 12.f, 9.5f, closeHot ? fg : muted);
+        } else if (isPin && !running) {
+            c.ic(0xe718, rx + rw - 18.f, y + rh * .5f, 11.f, dim);
+        }
+        y += rh + float(DockOverflowMetrics::ROW_GAP);
+    }
+
+    if (hasScroll) {
+        bool prevDay = c.day;
+        c.day = false;
+        float trackX = float(w - 11);
+        float trackY = float(DockOverflowMetrics::HEADER_H + 10);
+        float trackH = float(DockOverflowMetrics::MAX_VISIBLE * DockOverflowMetrics::ROW_H +
+                             (DockOverflowMetrics::MAX_VISIBLE - 1) * DockOverflowMetrics::ROW_GAP - 4);
+        c.box(trackX, trackY, 3.5f, trackH, 2.f, light ? 0x20000000 : 0x18ffffff);
+        float thumbH = max(24.f, trackH * float(DockOverflowMetrics::MAX_VISIBLE) / float(total));
+        float thumbY = trackY + (trackH - thumbH) * (float(first) / float(max(1, maxStart)));
+        c.box(trackX, thumbY, 3.5f, thumbH, 2.f, op(ac, 195));
+        c.day = prevDay;
+    }
+
+    // Footer contextual hint
+    float footY = float(h - DockOverflowMetrics::FOOTER_H - 1);
+    {
+        bool prevDay = c.day;
+        c.day = false;
+        c.line(12.f, footY, float(w - 12), footY, light ? 0x1a000000 : 0x16ffffff, 1.f);
+        c.day = prevDay;
+    }
+    wstring hint = tr(L"ЛКМ — открыть · ПКМ — меню · СКМ — новое", L"Click open · Right-click menu · Middle new");
+    if (hotId >= A_OV_CLOSE && hotId < A_OV_CLOSE + DockOverflowMetrics::MAX_VISIBLE)
+        hint = tr(L"Закрыть окно приложения", L"Close app window");
+    c.tx(hint, 12.f, footY, float(w - 24), float(DockOverflowMetrics::FOOTER_H), 10.5f, dim);
+    c.alpha = prevA;
+}
+
+struct DockOverflowWindow {
+    static constexpr float OPEN_DUR_MS = 140.f;
+    HWND hwnd = nullptr;
+    Surface surf;
+    Buttons btns;
+    vector<DockApp> items;
+    int scroll = 0;
+    bool visible = false;
+    bool animating = false;
+    Ticks openAt = 0;
+    Ticks lastHiddenAt = 0;
+    int anchorX = 0, anchorTopY = 0;
+    int lw = 0, lh = 0;
+    float z = 1.f;
+
+    float popT() const {
+        if (!animating || motion.instant) return 1.f;
+        return MotionEngine::easeOut(clamp(float(now() - openAt) / OPEN_DUR_MS, 0.f, 1.f));
+    }
+
+    void paint() {
+        if (!hwnd || !visible || items.empty()) return;
+        z = max(0.75f, ds);
+        lw = DockOverflowMetrics::W;
+        lh = DockOverflowMetrics::height(int(items.size()));
+        int pw = int(ceilf(lw * z)), ph = int(ceilf(lh * z));
+        HMONITOR mon = MonitorFromPoint(POINT{anchorX, anchorTopY}, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{sizeof(mi)};
+        RECT bounds{0, 0, sw > 0 ? sw : GetSystemMetrics(SM_CXSCREEN), sh > 0 ? sh : GetSystemMetrics(SM_CYSCREEN)};
+        if (GetMonitorInfoW(mon, &mi)) bounds = mi.rcMonitor;
+        POINT pos = systray::clampPopupPos(anchorX, anchorTopY, pw, ph, bounds, 8);
+        float t = popT();
+        int riseY = int(roundf((1.f - t) * 8.f * z));
+        surf.reset(pw, ph);
+        if (!surf.bitmap) return;
+        {
+            C c(surf.bitmap.get(), z, &btns, 0, DOCK);
+            paintDockOverflow(c, items, scroll, lw, lh, btns.hot, t);
+        }
+        surf.present(hwnd, pos.x, pos.y + riseY, -1);
+        SetWindowPos(hwnd, HWND_TOPMOST, pos.x, pos.y + riseY, pw, ph, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        if (animating && t >= 0.999f) {
+            animating = false;
+            KillTimer(hwnd, 1);
+        }
+    }
+
+    void show(const vector<DockApp> &apps, int ax, int ay) {
+        if (apps.empty()) {
+            hide();
+            return;
+        }
+        items = apps;
+        scroll = 0;
+        anchorX = ax;
+        anchorTopY = ay;
+        btns.hot = btns.down = -1;
+        if (!hwnd) {
+            // WDA_NONE preserved for NVIDIA Instant Replay / ShadowPlay compatibility.
+            hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                                   L"TetoDesk.DockOverflow.1", L"", WS_POPUP, 0, 0, 10, 10,
+                                   nullptr, nullptr, inst, nullptr);
+        }
+        if (!hwnd) return;
+        visible = true;
+        animating = !motion.instant;
+        openAt = now();
+        paint();
+        if (animating) SetTimer(hwnd, 1, 16, nullptr);
+        if (!testing) SetForegroundWindow(hwnd);
+        motion.dockNeedsPaint = true;
+    }
+
+    void scrollBy(int deltaRows) {
+        if (!visible || items.size() <= DockOverflowMetrics::MAX_VISIBLE) return;
+        int maxStart = int(items.size()) - DockOverflowMetrics::MAX_VISIBLE;
+        int next = clamp(scroll + deltaRows, 0, maxStart);
+        if (next != scroll) {
+            scroll = next;
+            paint();
+        }
+    }
+
+    void sync(const vector<DockApp> &apps) {
+        if (!visible || btns.down >= 0) return;
+        if (apps.empty()) {
+            hide();
+            return;
+        }
+        items = apps;
+        int maxStart = max(0, int(items.size()) - DockOverflowMetrics::MAX_VISIBLE);
+        scroll = clamp(scroll, 0, maxStart);
+        paint();
+    }
+
+    void hide() {
+        bool was = visible;
+        visible = false;
+        animating = false;
+        scroll = 0;
+        btns.hot = btns.down = -1;
+        if (hwnd) {
+            KillTimer(hwnd, 1);
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        surf.reset();
+        items.clear();
+        if (was) {
+            lastHiddenAt = now();
+            motion.dockNeedsPaint = true;
+        }
+    }
+
+    void destroy() {
+        hide();
+        if (hwnd) {
+            DestroyWindow(hwnd);
+            hwnd = nullptr;
+        }
+    }
+};
+
+inline DockOverflowWindow dockOverflowMenu;
 
 void dock(C &c, int w, int h, bool demo = false, bool forceBar = false) {
     c.scope = DOCK;
@@ -1142,9 +1790,24 @@ void dock(C &c, int w, int h, bool demo = false, bool forceBar = false) {
             else if (trayN > 0)
                 c.circle(x, capTop + capH - (barMode ? 3.5f : 6.f), barMode ? 1.8f : 2.f, op(ac, 210));
         } else if (id == A_OVERFLOW || id == A_TRASH || id == A_SHOW_DESKTOP) {
+            bool ovOpen = (id == A_OVERFLOW && dockOverflowMenu.visible);
+            if (id == A_OVERFLOW) {
+                overflowBtnX = x;
+                overflowBtnTopY = capTop;
+                if (ovOpen) {
+                    float bgS = barMode ? 30.f : 42.f;
+                    c.box(x - bgS * .5f, cy - bgS * .5f, bgS, bgS, barMode ? 8.f : 12.f, op(ac, 44), op(ac, 145));
+                }
+            }
             wchar_t glyph = id == A_TRASH ? 0xe74d : id == A_SHOW_DESKTOP ? 0xe7fb : 0xe712;
-            U col = id == A_SHOW_DESKTOP ? mix(muted, ac, max(hv, z)) : mix(muted, fg, max(hv, z));
+            U col = ovOpen ? ac : (id == A_SHOW_DESKTOP ? mix(muted, ac, max(hv, z)) : mix(muted, fg, max(hv, z)));
             c.ic(glyph, x, cy, size * .56f, col);
+            if (id == A_OVERFLOW) {
+                if (ovOpen)
+                    c.box(x - 6, capTop + capH - (barMode ? 4.5f : 8.f), 12, barMode ? 3.f : 4.f, 1.5f, ac);
+                else if (!dockOverflow.empty())
+                    c.circle(x, capTop + capH - (barMode ? 3.5f : 6.f), barMode ? 1.8f : 2.f, op(ac, 210));
+            }
         } else if (auto *app = dockApp(id)) {
             if (app->foreground) {
                 float bgS = barMode ? 30.f : 44.f;
@@ -1374,11 +2037,12 @@ void island(C &c, float t, int canvasW, bool demo = false) {
             auto &o = island2::state;
             if (o.kind == island2::OSD_VOLUME) {
                 c.ic(o.muted ? 0xe74f : 0xe767, ox + 22.f, 17.f, 14.f, o.muted ? ac : fg);
-                float bx = ox + 40.f, bw = max(48.f, curW - 108.f);
+                float titleW = o.muted ? 78.f : 48.f;
+                float bx = ox + 40.f, bw = max(32.f, curW - titleW - 60.f);
                 c.box(bx, 14.f, bw, 6.f, 3.f, 0x28ffffff);
                 float fillW = o.muted ? 0.f : bw * clamp(o.value, 0.f, 1.f);
                 if (fillW > 2.f) c.box(bx, 14.f, fillW, 6.f, 3.f, ac);
-                c.mono(o.title, ox + curW - 60.f, 0.f, 48.f, 34.f, 11.5f, o.muted ? ac : fg, 2);
+                c.mono(o.title, ox + curW - titleW - 12.f, 0.f, titleW, 34.f, 11.5f, o.muted ? ac : fg, 2);
             } else if (o.kind == island2::OSD_LANG) {
                 c.ic(0xe774, ox + 22.f, 17.f, 13.5f, ac);
                 c.tx(o.detail, ox + 38.f, 0.f, curW - 96.f, 34.f, 12.f, muted);
@@ -1489,7 +2153,7 @@ void island(C &c, float t, int canvasW, bool demo = false) {
             c.btn(A_RESET_TIME, x0 + 234.f, 174.f, 44.f, 38.f, L"", 0xe72c, 0);
             c.btn(A_FOCUS_LEN, x0 + 288.f, 174.f, 116.f, 38.f, num(p.focus) + tr(L" мин", L" min"), 0, 0);
         } else if (isTab == 3) {
-            tasks(c,int(x0+20),14,384,4);
+            tasks(c, int(x0 + 20), 14, 384, 4, false, true);
             c.btn(A_NEW_DAILY,x0+20,134,186,32,tr(L"Ежедневно",L"Daily"),0xe8ee,0);
             if(p.tasks.size()>4)c.btn(A_TASK_PAGE,x0+218,134,186,32,agenda::firstTask?tr(L"Назад",L"Back"):tr(L"Ещё",L"More"),0,0);
             c.btn(A_NEW_TASK, x0 + 20.f, 178.f, 186.f, 34.f, tr(L"Добавить", L"Add"), 0xe710, 1);
@@ -1623,7 +2287,7 @@ void topBar(C &c, int id) {
         c.hit(A_MIXER,38,0,42,float(h));
         c.hit(A_NETWORK,80,0,36,float(h));
         c.ic(0xe774,98,18,14,mix(muted,fg,c.hoverT(A_NETWORK)));
-        c.hit(A_SWITCH_KBD, 113, 0, 41, float(h));
+        c.hit(A_SWITCH_KBD, 116, 0, 38, float(h));
         float khv = c.hoverT(A_SWITCH_KBD);
         if (khv > 0.02f) c.box(117, 6, 33, float(h - 12), 6, op(fg, int(18 * khv)));
         c.mono(testing?L"RU":keyboardLang(),113,0,41,float(h),11,mix(muted,fg,khv),1);

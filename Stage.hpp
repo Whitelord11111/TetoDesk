@@ -157,6 +157,7 @@ void finishShow() {
     DestroyWindow(h);
     stageBuf.reset();
     stageArt.reset();
+    musicEditor.releaseScratch();
     screenButtons = Buttons{};
     nextCheck = 0;
     setTimerRate(32);
@@ -172,6 +173,8 @@ void loadStageArt() {
 }
 
 void beginShow(int type, bool withWall = false) {
+    dockOverflowMenu.hide();
+    winPeek.hide();
     if (showWnd) finishShow();
     showType = type;
     stageWall = withWall;
@@ -194,7 +197,7 @@ void beginShow(int type, bool withWall = false) {
         SetForegroundWindow(showWnd);
         SetFocus(showWnd);
     }
-    setTimerRate(type == 1 ? max(16, 1000 / p.fps) : 32);
+    setTimerRate(type == 1 ? 1000 / displays::fps() : 32);
 }
 
 void changeShow(int dir) {
@@ -298,6 +301,7 @@ LRESULT CALLBACK stageProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         screenButtons.down = hit;
+        SetCapture(h);
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     }
@@ -305,6 +309,7 @@ LRESULT CALLBACK stageProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (showType != 1) return 0;
         int id = screenButtons.down;
         screenButtons.down = -1;
+        if (GetCapture() == h) ReleaseCapture();
         auto [lx, ly] = stageCoords(lp);
         if (id >= 0 && id == screenButtons.detect(lx, ly)) {
             if (id == A_STOP)
@@ -317,6 +322,10 @@ LRESULT CALLBACK stageProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (showWnd) InvalidateRect(h, nullptr, FALSE);
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        screenButtons.down = -1;
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
     case WM_RBUTTONDOWN:
     case WM_CLOSE:
         finishShow();

@@ -148,6 +148,22 @@ struct State {
         selfCopyGuard = false;
         if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return false;
         if (!OpenClipboard(mainWnd)) return false;
+        static UINT excluded = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+        static UINT history = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+        static UINT cloud = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+        auto optedOut = [](UINT format) {
+            if (!format || !IsClipboardFormatAvailable(format)) return false;
+            HANDLE data = GetClipboardData(format);
+            if (!data || GlobalSize(data) < sizeof(DWORD)) return true;
+            auto value = static_cast<const DWORD *>(GlobalLock(data));
+            bool skip = !value || *value == 0;
+            if (value) GlobalUnlock(data);
+            return skip;
+        };
+        if ((excluded && IsClipboardFormatAvailable(excluded)) || optedOut(history) || optedOut(cloud)) {
+            CloseClipboard();
+            return false;
+        }
         wstring text;
         if (HANDLE hg = GetClipboardData(CF_UNICODETEXT)) {
             if (const wchar_t *ptr = (const wchar_t *)GlobalLock(hg)) {
@@ -157,6 +173,7 @@ struct State {
             }
         }
         CloseClipboard();
+        if (text.size() >= 48 && text.find_first_of(L" \t\r\n") == wstring::npos) return false;
         wstring preview = sanitizePreview(text, 28);
         if (preview.empty()) return false;
         pushClipText(text, hourStr(today()));
@@ -164,9 +181,8 @@ struct State {
         return true;
     }
 
-    bool copyClipBack(size_t idx) {
-        if (idx >= clips.size()) return false;
-        const wstring &txt = clips[idx].text;
+    bool copyText(const wstring &txt) {
+        if (txt.empty()) return false;
         if (!OpenClipboard(mainWnd)) return false;
         bool ok = false;
         if (EmptyClipboard()) {
@@ -189,6 +205,12 @@ struct State {
             }
         }
         CloseClipboard();
+        return ok;
+    }
+
+    bool copyClipBack(size_t idx) {
+        if (idx >= clips.size()) return false;
+        bool ok = copyText(clips[idx].text);
         if (ok) {
             copiedFlashIdx = int(idx);
             copiedFlashUntil = now() + 1100;
@@ -210,7 +232,7 @@ struct State {
         }
 
         // Observe live Volume/Mute and Keyboard Layout changes (after 2s startup grace)
-        if (!testing && deskOn() && p.island && p.osd && !quietEnv) {
+        if (!testing && deskOn() && p.island && p.osd && !quietEnv && sound.volumeReady) {
             if (!trackersInit) {
                 if (n > epoch + 2200) {
                     lastVol = sound.level;

@@ -15,9 +15,10 @@
 
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <dcomp.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -51,7 +52,9 @@ struct DesktopCompositor {
     bool ready = false;
     bool dirty = false;
     bool videoSupport = false;
+    bool needsDeskRebuild = false;
     uint32_t deviceGen = 0;
+    std::atomic<int> commitFailCount{0};
 
     DesktopCompositor() {
         InitializeCriticalSection(&gpuLock);
@@ -67,10 +70,70 @@ struct DesktopCompositor {
     }
 
     bool init() {
-        if (ready && dev && ctx && dcomp) return true;
-        shutdown();
-
         GpuGuard g(&gpuLock);
+        return initLocked();
+    }
+
+    void shutdown() {
+        GpuGuard g(&gpuLock);
+        shutdownLocked();
+    }
+
+    bool isDeviceLost(HRESULT hr = S_OK) const {
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+            hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR)
+            return true;
+        if (commitFailCount.load(std::memory_order_relaxed) >= 3) return true;
+        if (dev && FAILED(dev->GetDeviceRemovedReason())) return true;
+        return false;
+    }
+
+    void trimIdleCaches() {
+        diagnostics::Scope trace(diagnostics::Phase::GraphicsTrim);
+        GpuGuard guard(&gpuLock);
+        IDXGIDevice3 *device = nullptr;
+        if (ready && dxgi && SUCCEEDED(dxgi->QueryInterface(IID_PPV_ARGS(&device)))) {
+            device->Trim();
+            device->Release();
+        }
+    }
+
+    bool recover() {
+        diagnostics::Scope trace(diagnostics::Phase::CompositionRecover);
+        GpuGuard g(&gpuLock);
+        shutdownLocked();
+        if (initLocked()) {
+            needsDeskRebuild = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool commit() {
+        diagnostics::Scope trace(diagnostics::Phase::CompositionCommit);
+        if (!ready || !dcomp || !dirty) return true;
+        GpuGuard g(&gpuLock);
+        if (!ready || !dcomp) return false;
+        HRESULT hr = dcomp->Commit();
+        if (SUCCEEDED(hr)) {
+            dirty = false;
+            commitFailCount.store(0, std::memory_order_relaxed);
+            return true;
+        }
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+            hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR) {
+            commitFailCount.store(3, std::memory_order_relaxed);
+        } else {
+            commitFailCount.fetch_add(1, std::memory_order_relaxed);
+        }
+        return false;
+    }
+
+private:
+    bool initLocked() {
+        if (ready && dev && ctx && dcomp) return true;
+        shutdownLocked();
+
         D3D_FEATURE_LEVEL fl{};
         HRESULT hr = D3D11CreateDevice(
             nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
@@ -117,46 +180,24 @@ struct DesktopCompositor {
 
         ready = true;
         dirty = false;
-        ++deviceGen;
+        commitFailCount.store(0, std::memory_order_relaxed);
+        if (++deviceGen == 0) ++deviceGen;
         return true;
     }
 
-    void shutdown() {
-        GpuGuard g(&gpuLock);
-        shutdownLocked();
-    }
-
-    bool isDeviceLost(HRESULT hr = S_OK) const {
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
-            hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR)
-            return true;
-        if (dev && FAILED(dev->GetDeviceRemovedReason())) return true;
-        return false;
-    }
-
-    bool recover() {
-        shutdown();
-        return init();
-    }
-
-    bool commit() {
-        if (!ready || !dcomp || !dirty) return true;
-        GpuGuard g(&gpuLock);
-        HRESULT hr = dcomp->Commit();
-        dirty = false;
-        if (FAILED(hr) && isDeviceLost(hr)) return false;
-        return SUCCEEDED(hr);
-    }
-
-private:
     void shutdownLocked() {
+        const bool hadDevice = ready || dev || ctx || dxgi || dcomp;
         ready = false;
         dirty = false;
         videoSupport = false;
+        commitFailCount.store(0, std::memory_order_relaxed);
         safeRelease(dcomp);
         safeRelease(dxgi);
         safeRelease(ctx);
         safeRelease(dev);
+        if (hadDevice) {
+            if (++deviceGen == 0) ++deviceGen;
+        }
     }
 };
 
@@ -206,6 +247,7 @@ struct LayerTarget {
         }
 
         if (!surf || surfW != w || surfH != hgt) {
+            if (visual) visual->SetContent(nullptr);
             safeRelease(surf);
             HRESULT hr = compositor.dcomp->CreateSurface(
                 UINT(w), UINT(hgt), DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surf);
@@ -224,6 +266,7 @@ struct LayerTarget {
         if (FAILED(hr) || !tex) {
             if (compositor.isDeviceLost(hr)) return false;
             // Surface may need recreation after mode/display change
+            if (visual) visual->SetContent(nullptr);
             safeRelease(surf);
             surfW = surfH = 0;
             return false;
@@ -269,13 +312,24 @@ struct WallCompositor {
 
     IDCompositionVisual *fxVis = nullptr;
     IDCompositionScaleTransform *fxScale = nullptr;
+    IDCompositionEffectGroup *fxEff = nullptr;
     IDCompositionSurface *fxSurf = nullptr;
+    ID3D11Texture2D *fxUpload = nullptr;
+    bool fxUploadUnavailable = false;
+    float fxOpacity = 1.f;
+
+    void releaseUpload() {
+        safeRelease(fxUpload);
+        fxUploadUnavailable = false;
+    }
     int fxW = 0, fxH = 0;
 
     ~WallCompositor() { reset(); }
 
     void reset() {
+        releaseUpload();
         safeRelease(fxSurf);
+        safeRelease(fxEff);
         safeRelease(fxScale);
         safeRelease(fxVis);
         safeRelease(mediaSurf);
@@ -292,6 +346,7 @@ struct WallCompositor {
         gen = 0;
         dstW = dstH = mediaW = mediaH = prevW = prevH = fxW = fxH = 0;
         crossfading = false;
+        fxOpacity = 1.f;
         if (compositor.ready) compositor.dirty = true;
     }
 
@@ -320,6 +375,13 @@ struct WallCompositor {
             if (FAILED(dc->CreateVisual(&fxVis)) || !fxVis) { reset(); return false; }
             if (FAILED(dc->CreateScaleTransform(&fxScale)) || !fxScale) { reset(); return false; }
             fxVis->SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+            fxOpacity = 1.f;
+            if (SUCCEEDED(dc->CreateEffectGroup(&fxEff)) && fxEff) {
+                fxEff->SetOpacity(1.f);
+                if (FAILED(fxVis->SetEffect(fxEff))) {
+                    safeRelease(fxEff);
+                }
+            }
 
             root->AddVisual(prevVis, FALSE, nullptr);
             root->AddVisual(mediaVis, TRUE, prevVis);
@@ -383,7 +445,10 @@ struct WallCompositor {
     bool presentMediaTexture(HWND h, ID3D11Texture2D *srcTex, UINT subIdx,
                              int srcW, int srcH, int screenW, int screenH) {
         if (!srcTex || srcW <= 0 || srcH <= 0) return false;
+        if (!compositor.ready) return false;
+        const uint32_t beforeGen = compositor.deviceGen;
         if (!bind(h, screenW, screenH)) return false;
+        if (!compositor.ready || compositor.deviceGen != beforeGen) return false;
         if (!ensureMediaSurface(srcW, srcH)) return false;
 
         ID3D11Texture2D *dstTex = nullptr;
@@ -391,20 +456,25 @@ struct WallCompositor {
         HRESULT hr = mediaSurf->BeginDraw(nullptr, IID_PPV_ARGS(&dstTex), &off);
         if (FAILED(hr) || !dstTex) {
             if (!compositor.isDeviceLost(hr)) {
+                if (mediaVis) mediaVis->SetContent(nullptr);
                 safeRelease(mediaSurf);
                 mediaW = mediaH = 0;
             }
             return false;
         }
+        bool copied = false;
         {
             GpuGuard g(&compositor.gpuLock);
-            D3D11_BOX srcBox{0, 0, 0, UINT(srcW), UINT(srcH), 1};
-            compositor.ctx->CopySubresourceRegion(
-                dstTex, 0, UINT(off.x), UINT(off.y), 0, srcTex, subIdx, &srcBox);
+            if (compositor.ready && compositor.ctx && compositor.deviceGen == beforeGen) {
+                D3D11_BOX srcBox{0, 0, 0, UINT(srcW), UINT(srcH), 1};
+                compositor.ctx->CopySubresourceRegion(
+                    dstTex, 0, UINT(off.x), UINT(off.y), 0, srcTex, subIdx, &srcBox);
+                copied = true;
+            }
         }
         dstTex->Release();
         hr = mediaSurf->EndDraw();
-        if (FAILED(hr)) return false;
+        if (FAILED(hr) || !copied) return false;
 
         compositor.dirty = true;
         return true;
@@ -422,6 +492,7 @@ struct WallCompositor {
         HRESULT hr = mediaSurf->BeginDraw(nullptr, IID_PPV_ARGS(&dstTex), &off);
         if (FAILED(hr) || !dstTex) {
             if (!compositor.isDeviceLost(hr)) {
+                if (mediaVis) mediaVis->SetContent(nullptr);
                 safeRelease(mediaSurf);
                 mediaW = mediaH = 0;
             }
@@ -447,6 +518,8 @@ struct WallCompositor {
         if (!bind(h, screenW, screenH)) return false;
 
         if (!fxSurf || fxW != srcW || fxH != srcH) {
+            if (fxVis) fxVis->SetContent(nullptr);
+            releaseUpload();
             safeRelease(fxSurf);
             HRESULT hr = compositor.dcomp->CreateSurface(
                 UINT(srcW), UINT(srcH), DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &fxSurf);
@@ -465,6 +538,8 @@ struct WallCompositor {
         HRESULT hr = fxSurf->BeginDraw(nullptr, IID_PPV_ARGS(&dstTex), &off);
         if (FAILED(hr) || !dstTex) {
             if (!compositor.isDeviceLost(hr)) {
+                if (fxVis) fxVis->SetContent(nullptr);
+                releaseUpload();
                 safeRelease(fxSurf);
                 fxW = fxH = 0;
             }
@@ -473,7 +548,29 @@ struct WallCompositor {
         {
             GpuGuard g(&compositor.gpuLock);
             D3D11_BOX box{UINT(off.x), UINT(off.y), 0, UINT(off.x + srcW), UINT(off.y + srcH), 1};
-            compositor.ctx->UpdateSubresource(dstTex, 0, &box, bgra, UINT(stride), 0);
+            // Keep one upload surface for large overlays instead of queuing full
+            // driver-managed copies. Never wait for the GPU to finish a prior copy.
+            if (!fxUpload && !fxUploadUnavailable && size_t(srcW) * srcH >= 512 * 512) {
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = srcW;
+                td.Height = srcH;
+                td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                td.Usage = D3D11_USAGE_STAGING;
+                td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                fxUploadUnavailable = FAILED(compositor.dev->CreateTexture2D(&td, nullptr, &fxUpload));
+            }
+            D3D11_MAPPED_SUBRESOURCE map{};
+            if (fxUpload && SUCCEEDED(compositor.ctx->Map(fxUpload, 0, D3D11_MAP_WRITE,
+                                                          D3D11_MAP_FLAG_DO_NOT_WAIT, &map))) {
+                auto *out = static_cast<BYTE *>(map.pData);
+                for (int y = 0; y < srcH; ++y)
+                    memcpy(out + size_t(y) * map.RowPitch, bgra + size_t(y) * stride, size_t(srcW) * 4);
+                compositor.ctx->Unmap(fxUpload, 0);
+                compositor.ctx->CopySubresourceRegion(dstTex, 0, off.x, off.y, 0, fxUpload, 0, nullptr);
+            } else {
+                compositor.ctx->UpdateSubresource(dstTex, 0, &box, bgra, UINT(stride), 0);
+            }
         }
         dstTex->Release();
         hr = fxSurf->EndDraw();
@@ -483,9 +580,29 @@ struct WallCompositor {
         return true;
     }
 
+    bool hasFxOpacityEffect() const { return fxEff != nullptr; }
+    float currentFxOpacity() const { return fxOpacity; }
+
+    // Apply opacity once to fxVis via its dedicated effect group (never touches mediaEff).
+    // Returns false if fxEff is unavailable so caller can run software premultiplied alpha fallback once.
+    bool setFxOpacity(float opacity) {
+        opacity = std::clamp(opacity, 0.f, 1.f);
+        if (!fxEff) return false;
+        if (fabsf(opacity - fxOpacity) > 0.001f) {
+            if (FAILED(fxEff->SetOpacity(opacity))) return false;
+            fxOpacity = opacity;
+            compositor.dirty = true;
+        }
+        return true;
+    }
+
     void clearFx() {
-        if (!fxSurf) return;
+        bool hadFx = (fxSurf != nullptr) || (fabsf(fxOpacity - 1.f) > 0.001f);
+        if (!hadFx) return;
         if (fxVis) fxVis->SetContent(nullptr);
+        if (fxEff) fxEff->SetOpacity(1.f);
+        fxOpacity = 1.f;
+        releaseUpload();
         safeRelease(fxSurf);
         fxW = fxH = 0;
         if (compositor.ready) compositor.dirty = true;
@@ -494,6 +611,7 @@ struct WallCompositor {
 private:
     bool ensureMediaSurface(int w, int h) {
         if (mediaSurf && mediaW == w && mediaH == h) return true;
+        if (mediaVis) mediaVis->SetContent(nullptr);
         safeRelease(mediaSurf);
         // DXGI_ALPHA_MODE_IGNORE guarantees opaque wallpaper even if a codec emits alpha=0,
         // while mediaEff->SetOpacity() still crossfades cleanly on the GPU.

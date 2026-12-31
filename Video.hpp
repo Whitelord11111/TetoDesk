@@ -1,9 +1,9 @@
 #pragma once
 // Native Windows Media Foundation (+ animated GIF fallback) live video wallpaper engine for Teto Desk 2.0.
-// Primary path: Hardware DXVA2/D3D11 decode + GPU video processor -> zero-copy ID3D11Texture2D
-//   (MFVideoFormat_ARGB32 -> DXGI_FORMAT_B8G8R8A8_UNORM, A=255) directly into WallCompositor.
+// Built-in scenes use DXVA NV12 -> one D3D11 BGRA target. Other video goes through
+// Media Foundation's ARGB32 processor to preserve crop, range and transfer characteristics.
 // Fallback path: Software IMFSourceReader (MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING) -> BGRA buffer.
-// Zero external dependencies; seamless zero-stall looping; 0% CPU when paused or occluded.
+// Uses Windows media components.
 
 #include "Compositor.hpp"
 #include <mfapi.h>
@@ -38,9 +38,13 @@ struct VideoRuntime {
         if (started) return true;
         if (attempted) return false;
         attempted = true;
-        modPlat = LoadLibraryW(L"mfplat.dll");
-        modRW = LoadLibraryW(L"mfreadwrite.dll");
-        if (!modPlat || !modRW) return false;
+        modPlat = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        modRW = LoadLibraryExW(L"mfreadwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!modPlat || !modRW) {
+            if (modRW) { FreeLibrary(modRW); modRW = nullptr; }
+            if (modPlat) { FreeLibrary(modPlat); modPlat = nullptr; }
+            return false;
+        }
         fnStartup = reinterpret_cast<FnMFStartup>(GetProcAddress(modPlat, "MFStartup"));
         fnShutdown = reinterpret_cast<FnMFShutdown>(GetProcAddress(modPlat, "MFShutdown"));
         fnCreateAttributes = reinterpret_cast<FnMFCreateAttributes>(GetProcAddress(modPlat, "MFCreateAttributes"));
@@ -49,10 +53,19 @@ struct VideoRuntime {
             reinterpret_cast<FnMFCreateDXGIDeviceManager>(GetProcAddress(modPlat, "MFCreateDXGIDeviceManager"));
         fnCreateSourceReaderFromURL =
             reinterpret_cast<FnMFCreateSourceReaderFromURL>(GetProcAddress(modRW, "MFCreateSourceReaderFromURL"));
-        if (!fnStartup || !fnShutdown || !fnCreateAttributes || !fnCreateMediaType || !fnCreateSourceReaderFromURL)
+        if (!fnStartup || !fnShutdown || !fnCreateAttributes || !fnCreateMediaType || !fnCreateSourceReaderFromURL) {
+            FreeLibrary(modRW);
+            FreeLibrary(modPlat);
+            modRW = modPlat = nullptr;
             return false;
+        }
         HRESULT hr = fnStartup(MF_VERSION, MFSTARTUP_LITE);
         started = SUCCEEDED(hr);
+        if (!started) {
+            FreeLibrary(modRW);
+            FreeLibrary(modPlat);
+            modRW = modPlat = nullptr;
+        }
         return started;
     }
     void shutdown() {
@@ -63,9 +76,12 @@ struct VideoRuntime {
 
 inline VideoRuntime videoRuntime;
 
-inline void copyBgrxToBgraOpaque(const uint8_t *src, int srcStride, uint8_t *dst, int w, int h) {
-    if (!src || !dst || w <= 0 || h <= 0) return;
-    const uint8_t *rowSrc = srcStride < 0 ? (src + int64_t(-srcStride) * (h - 1)) : src;
+// scan0 must already point to visual scanline 0 (negative srcStride walks backwards from visual top row).
+inline void copyBgrxToBgraOpaqueScan0(const uint8_t *scan0, int srcStride, uint8_t *dst, int w, int h) {
+    if (!scan0 || !dst || w <= 0 || h <= 0) return;
+    const int64_t absStride = srcStride < 0 ? -int64_t(srcStride) : int64_t(srcStride);
+    if (absStride < int64_t(w) * 4) return;
+    const uint8_t *rowSrc = scan0;
     for (int y = 0; y < h; ++y) {
         const uint32_t *s = reinterpret_cast<const uint32_t *>(rowSrc);
         uint32_t *d = reinterpret_cast<uint32_t *>(dst + size_t(y) * size_t(w) * 4);
@@ -82,9 +98,11 @@ inline void copyBgrxToBgraOpaque(const uint8_t *src, int srcStride, uint8_t *dst
 }
 
 // Downscale BGRA/BGRX buffer into a tight opaque PARGB buffer (maxDim caps longest edge).
-inline void downsampleBgraOpaque(const uint8_t *src, int srcStride, int sw, int sh,
-                                 std::vector<uint8_t> &dst, int &dw, int &dh, int maxDim = 1280) {
-    if (!src || sw <= 0 || sh <= 0) {
+// scan0 must already point to visual scanline 0 (negative srcStride walks backwards from visual top row).
+inline void downsampleBgraOpaqueScan0(const uint8_t *scan0, int srcStride, int sw, int sh,
+                                      std::vector<uint8_t> &dst, int &dw, int &dh, int maxDim = 1280) {
+    const int64_t absStride = srcStride < 0 ? -int64_t(srcStride) : int64_t(srcStride);
+    if (!scan0 || sw <= 0 || sh <= 0 || absStride < int64_t(sw) * 4) {
         dw = dh = 0;
         return;
     }
@@ -92,16 +110,44 @@ inline void downsampleBgraOpaque(const uint8_t *src, int srcStride, int sw, int 
     dw = std::max(1, int(sw * z + 0.5f));
     dh = std::max(1, int(sh * z + 0.5f));
     dst.resize(size_t(dw) * size_t(dh) * 4);
-    const uint8_t *base = srcStride < 0 ? (src + int64_t(-srcStride) * (sh - 1)) : src;
+    if (sw == dw && sh == dh) {
+        copyBgrxToBgraOpaqueScan0(scan0, srcStride, dst.data(), dw, dh);
+        return;
+    }
+    // Calculate the exact source columns once per image instead of dividing for every pixel of every row.
+    int columns[1280];
+    const bool indexed = dw <= int(std::size(columns));
+    if (indexed)
+        for (int x = 0; x < dw; ++x) columns[x] = int(int64_t(x) * sw / dw);
     for (int y = 0; y < dh; ++y) {
-        int sy = std::min(sh - 1, int(int64_t(y) * sh / dh));
-        const uint32_t *srow = reinterpret_cast<const uint32_t *>(base + int64_t(sy) * srcStride);
+        int sy = int(int64_t(y) * sh / dh);
+        const uint32_t *srow = reinterpret_cast<const uint32_t *>(scan0 + int64_t(sy) * srcStride);
         uint32_t *drow = reinterpret_cast<uint32_t *>(dst.data() + size_t(y) * size_t(dw) * 4);
-        for (int x = 0; x < dw; ++x) {
-            int sx = std::min(sw - 1, int(int64_t(x) * sw / dw));
-            drow[x] = srow[sx] | 0xFF000000u;
+        if (indexed) {
+            for (int x = 0; x < dw; ++x) drow[x] = srow[columns[x]] | 0xFF000000u;
+        } else {
+            for (int x = 0; x < dw; ++x) drow[x] = srow[int64_t(x) * sw / dw] | 0xFF000000u;
         }
     }
+}
+
+// Legacy buffer-base wrappers (src points to lowest memory address; negative srcStride flips from bottom row).
+inline void copyBgrxToBgraOpaque(const uint8_t *src, int srcStride, uint8_t *dst, int w, int h) {
+    if (!src || !dst || w <= 0 || h <= 0) return;
+    const int64_t absStride = srcStride < 0 ? -int64_t(srcStride) : int64_t(srcStride);
+    const uint8_t *scan0 = srcStride < 0 ? (src + absStride * int64_t(h - 1)) : src;
+    copyBgrxToBgraOpaqueScan0(scan0, srcStride, dst, w, h);
+}
+
+inline void downsampleBgraOpaque(const uint8_t *src, int srcStride, int sw, int sh,
+                                 std::vector<uint8_t> &dst, int &dw, int &dh, int maxDim = 1280) {
+    if (!src || sw <= 0 || sh <= 0) {
+        dw = dh = 0;
+        return;
+    }
+    const int64_t absStride = srcStride < 0 ? -int64_t(srcStride) : int64_t(srcStride);
+    const uint8_t *scan0 = srcStride < 0 ? (src + absStride * int64_t(sh - 1)) : src;
+    downsampleBgraOpaqueScan0(scan0, srcStride, sw, sh, dst, dw, dh, maxDim);
 }
 
 // Fast cover-crop BGRA blit directly into a 32bpp Surface (used for Win10 non-DComp live video fallback).
@@ -172,6 +218,56 @@ inline wstring videoCachePathFor(const wstring &srcPath) {
         mixBytes(&fad.ftLastWriteTime, sizeof(fad.ftLastWriteTime));
     }
     return videoCacheDir() + fmt(L"\\%016llx.mp4", static_cast<unsigned long long>(h));
+}
+
+inline void touchVideoCacheFile(const wstring &path) {
+    if (path.empty()) return;
+    HANDLE hf = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf != INVALID_HANDLE_VALUE) {
+        FILETIME ft{};
+        GetSystemTimeAsFileTime(&ft);
+        SetFileTime(hf, nullptr, nullptr, &ft);
+        CloseHandle(hf);
+    }
+}
+
+inline void pruneVideoCache(const wstring &keepPath = L"", uint64_t maxBytes = 1024ULL * 1024ULL * 1024ULL) {
+    wstring dir = videoCacheDir();
+    if (dir.empty()) return;
+    struct CacheEntry {
+        wstring path;
+        uint64_t size = 0;
+        uint64_t mtime = 0;
+    };
+    std::vector<CacheEntry> entries;
+    uint64_t totalBytes = 0;
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW((dir + L"\\*.mp4").c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        wstring name(fd.cFileName);
+        if (name.size() >= 9 && _wcsicmp(name.c_str() + name.size() - 9, L".part.mp4") == 0) continue;
+        uint64_t sz = (uint64_t(fd.nFileSizeHigh) << 32) | uint64_t(fd.nFileSizeLow);
+        uint64_t mt = (uint64_t(fd.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fd.ftLastWriteTime.dwLowDateTime);
+        entries.push_back({dir + L"\\" + name, sz, mt});
+        totalBytes += sz;
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+
+    if (totalBytes <= maxBytes) return;
+    std::sort(entries.begin(), entries.end(),
+              [](const CacheEntry &a, const CacheEntry &b) { return a.mtime < b.mtime; });
+    for (const auto &e : entries) {
+        if (totalBytes <= maxBytes) break;
+        if (!keepPath.empty() && _wcsicmp(e.path.c_str(), keepPath.c_str()) == 0) continue;
+        if (DeleteFileW(e.path.c_str())) {
+            totalBytes = totalBytes > e.size ? (totalBytes - e.size) : 0;
+        }
+    }
 }
 
 inline wstring findFfmpegExe() {
@@ -301,7 +397,7 @@ inline Pic extractVideoPoster(const wstring &path, int maxDim = 900) {
     if (SUCCEEDED(reader->GetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur)) && cur) {
         MFGetAttributeSize(cur, MF_MT_FRAME_SIZE, &w, &h);
         UINT32 rs = 0;
-        if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &rs)))
+        if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &rs)) && rs != 0)
             defStride = LONG(rs);
         else
             defStride = LONG(w) * 4;
@@ -332,14 +428,21 @@ inline Pic extractVideoPoster(const wstring &path, int maxDim = 900) {
             LONG pitch = defStride;
             if (SUCCEEDED(buf->QueryInterface(IID_PPV_ARGS(&b2d))) && b2d) {
                 if (SUCCEEDED(b2d->Lock2D(&ptr, &pitch)) && ptr) {
-                    downsampleBgraOpaque(ptr, int(pitch), int(w), int(h), scaled, dw, dh, maxDim);
+                    const uint64_t absPitch = pitch < 0 ? uint64_t(-int64_t(pitch)) : uint64_t(pitch);
+                    if (absPitch >= uint64_t(w) * 4)
+                        downsampleBgraOpaqueScan0(ptr, int(pitch), int(w), int(h), scaled, dw, dh, maxDim);
                     b2d->Unlock2D();
                 }
                 b2d->Release();
             } else {
                 DWORD ml = 0, cl = 0;
                 if (SUCCEEDED(buf->Lock(&ptr, &ml, &cl)) && ptr) {
-                    downsampleBgraOpaque(ptr, int(defStride), int(w), int(h), scaled, dw, dh, maxDim);
+                    const uint64_t absStride = defStride < 0 ? uint64_t(-int64_t(defStride)) : uint64_t(defStride);
+                    if (absStride >= uint64_t(w) * 4 && uint64_t(cl) >= absStride * uint64_t(h)) {
+                        const uint8_t *scan0 =
+                            defStride < 0 ? (ptr + int64_t(absStride) * int64_t(h - 1)) : ptr;
+                        downsampleBgraOpaqueScan0(scan0, int(defStride), int(w), int(h), scaled, dw, dh, maxDim);
+                    }
                     buf->Unlock();
                 }
             }
@@ -350,7 +453,7 @@ inline Pic extractVideoPoster(const wstring &path, int maxDim = 900) {
                 Rect rc(0, 0, dw, dh);
                 if (im->LockBits(&rc, ImageLockModeWrite, PixelFormat32bppPARGB, &bd) == Ok) {
                     for (int y = 0; y < dh; ++y)
-                        memcpy(static_cast<uint8_t *>(bd.Scan0) + size_t(y) * size_t(bd.Stride),
+                        memcpy(static_cast<uint8_t *>(bd.Scan0) + int64_t(y) * int64_t(bd.Stride),
                                scaled.data() + size_t(y) * size_t(dw) * 4, size_t(dw) * 4);
                     im->UnlockBits(&bd);
                     result = std::move(im);
@@ -365,10 +468,127 @@ inline Pic extractVideoPoster(const wstring &path, int maxDim = 900) {
     return result;
 }
 
-// Asynchronous seamless-looping video player with hardware zero-copy GPU ring + CPU fallback + GIF support.
+// Assign samples to slots on the media timeline (100 ns). A late frame
+// consumes its own slot without moving the deadlines of subsequent frames.
+struct MediaCadence {
+    int rate = 0;
+    LONGLONG origin = 0, last = 0, slot = -1;
+
+    bool accept(LONGLONG pts, int limit) {
+        if (rate != limit || pts < last) {
+            rate = limit;
+            origin = pts;
+            slot = -1;
+        }
+        last = pts;
+        // Allow 0.1 ms for rounded container timestamps and rational frame rates.
+        const auto elapsed = static_cast<ULONGLONG>(pts) - static_cast<ULONGLONG>(origin);
+        const auto current = LONGLONG((elapsed + 1000) * rate / 10000000);
+        if (current == slot) return false;
+        slot = current;
+        return true;
+    }
+};
+
+// For bundled progressive, limited-range BT.709 1080p NV12 scenes, and B8G8R8X8 -> B8G8R8A8 opaque conversion.
+// The H.264 decoder may pad to 1088 rows. Never expose the padding to DComp.
+struct NativeVideoBlit {
+    ID3D11VideoDevice *device = nullptr;
+    ID3D11VideoContext *context = nullptr;
+    ID3D11VideoProcessorEnumerator *formats = nullptr;
+    ID3D11VideoProcessor *processor = nullptr;
+    ID3D11VideoProcessorOutputView *target = nullptr;
+    ID3D11Texture2D *boundDst = nullptr; // non-owning; re-init if dst changes
+    UINT boundW = 0, boundH = 0;
+    bool boundRgbx = false;
+
+    ~NativeVideoBlit() { reset(); }
+    void reset() {
+        boundDst = nullptr;
+        boundW = boundH = 0;
+        boundRgbx = false;
+        safeRelease(target);
+        safeRelease(processor);
+        safeRelease(formats);
+        safeRelease(context);
+        safeRelease(device);
+    }
+
+    bool init(ID3D11Texture2D *dst, UINT fps, UINT width = 1920, UINT height = 1080, bool rgbxInput = false) {
+        reset();
+        if (!dst || !compositor.dev || !compositor.ctx || width == 0 || height == 0) return false;
+        if (fps == 0) fps = 30;
+        if (FAILED(compositor.dev->QueryInterface(IID_PPV_ARGS(&device))) || !device ||
+            FAILED(compositor.ctx->QueryInterface(IID_PPV_ARGS(&context))) || !context) {
+            reset();
+            return false;
+        }
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC info{};
+        info.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        info.InputFrameRate = info.OutputFrameRate = DXGI_RATIONAL{fps, 1};
+        info.InputWidth = info.OutputWidth = width;
+        info.InputHeight = info.OutputHeight = height;
+        info.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
+        out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        if (FAILED(device->CreateVideoProcessorEnumerator(&info, &formats)) || !formats ||
+            FAILED(device->CreateVideoProcessor(formats, 0, &processor)) || !processor ||
+            FAILED(device->CreateVideoProcessorOutputView(dst, formats, &out, &target)) || !target) {
+            reset();
+            return false;
+        }
+        RECT rect{0, 0, LONG(width), LONG(height)};
+        context->VideoProcessorSetStreamSourceRect(processor, 0, TRUE, &rect);
+        context->VideoProcessorSetStreamDestRect(processor, 0, TRUE, &rect);
+        context->VideoProcessorSetStreamFrameFormat(processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        context->VideoProcessorSetStreamAutoProcessingMode(processor, 0, FALSE);
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE inSpace{}, outSpace{};
+        if (rgbxInput) {
+            inSpace.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+            outSpace.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        } else {
+            inSpace.YCbCr_Matrix = 1;
+            inSpace.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+            outSpace.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        }
+        context->VideoProcessorSetStreamColorSpace(processor, 0, &inSpace);
+        context->VideoProcessorSetOutputColorSpace(processor, &outSpace);
+        // Best-effort opaque alpha fill for Win10 DXGI_ALPHA_MODE_PREMULTIPLIED fallback safety.
+        context->VideoProcessorSetOutputAlphaFillMode(
+            processor, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, 0);
+        boundDst = dst;
+        boundW = width;
+        boundH = height;
+        boundRgbx = rgbxInput;
+        return true;
+    }
+
+    bool convert(ID3D11Texture2D *src, UINT slice, ID3D11Texture2D *dst, UINT fps,
+                 UINT width = 1920, UINT height = 1080, bool rgbxInput = false) {
+        if (!src || !dst) return false;
+        if ((!target || dst != boundDst || width != boundW || height != boundH || rgbxInput != boundRgbx) &&
+            !init(dst, fps, width, height, rgbxInput))
+            return false;
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
+        in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        in.Texture2D.ArraySlice = slice;
+        ID3D11VideoProcessorInputView *view = nullptr;
+        if (FAILED(device->CreateVideoProcessorInputView(src, formats, &in, &view)) || !view) return false;
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = view;
+        HRESULT hr = context->VideoProcessorBlt(processor, target, 0, 1, &stream);
+        view->Release();
+        return SUCCEEDED(hr);
+    }
+};
+
+// Asynchronous seamless-looping video player with hardware GPU transfer + CPU fallback + GIF support.
 struct LiveVideo {
     wstring path;
     bool allowHardware = true;
+    bool nativeScene = false;
+    bool hardwareFailed = false; // worker only, cleared before starting a new thread
 
     HANDLE thread = nullptr;
     HANDLE wakeEvent = nullptr;
@@ -381,17 +601,20 @@ struct LiveVideo {
     std::atomic<bool> failedFlag{false};
     std::atomic<uint64_t> frameSeq{0};
     std::atomic<int> maxFps{60};
+    std::atomic<int> sourceFps{30};
+    std::atomic<uint64_t> decodedFrames{0};
+    std::atomic<uint64_t> publishedFrames{0};
+    std::atomic<uint64_t> presentedFrames{0};
 
-    // Double-buffered outputs protected by frameLock
-    int readIdx = 0;
+    // frameLock serializes submission to the same immediate D3D context.
+    // The next copy cannot overwrite the frame before the compositor reads it.
     int vidW = 0, vidH = 0;
     bool usingGpu = false;
     uint32_t gpuGen = 0;
-    ID3D11Texture2D *gpuRing[2]{nullptr, nullptr};
+    ID3D11Texture2D *gpuFrame = nullptr;
     std::vector<uint8_t> cpuPixels;
 
     // Optional downscaled preview buffer for Studio Hero / Wallpapers / Stage
-    // CPU access on both sides is serialized by frameLock; only the GPU needs two textures.
     std::vector<uint8_t> previewPx;
     bool trimPreview = false; // UI thread only
     int previewW = 0, previewH = 0;
@@ -425,7 +648,7 @@ struct LiveVideo {
 
     void setWantPreview(bool want) {
         bool prev = wantPreview.exchange(want);
-        if (!prev && want && wakeEvent) SetEvent(wakeEvent);
+        if (prev != want && (want || pausedFlag.load()) && wakeEvent) SetEvent(wakeEvent);
         if (want) { trimPreview=false; return; }
         if (prev) {
             trimPreview=true;
@@ -444,14 +667,15 @@ struct LiveVideo {
         }
     }
 
-    void setMaxFps(int fps) { maxFps.store(std::clamp(fps, 15, 60)); }
+    void setMaxFps(int fps) { maxFps.store(std::clamp(fps, 15, 240)); }
 
-    bool open(const wstring &filePath, bool hw = true, bool startPaused = false) {
+    bool open(const wstring &filePath, bool hw = true, bool startPaused = false, bool native = false) {
         if (filePath.empty() || !PathFileExistsW(filePath.c_str())) {
             close();
             return false;
         }
-        if (isOpen() && path == filePath && allowHardware == hw) {
+        const bool wantNative = native && hw && !previewOnly;
+        if (isOpen() && path == filePath && allowHardware == hw && nativeScene == wantNative) {
             setPaused(startPaused);
             return true;
         }
@@ -460,10 +684,16 @@ struct LiveVideo {
 
         path = filePath;
         allowHardware = hw;
+        nativeScene = wantNative;
+        hardwareFailed = false;
         stopFlag.store(false);
         pausedFlag.store(startPaused);
         failedFlag.store(false);
         frameSeq.store(0);
+        sourceFps.store(30);
+        decodedFrames.store(0);
+        publishedFrames.store(0);
+        presentedFrames.store(0);
         uiPreviewSeq = 0;
         uiPreviewBmp.reset();
         std::vector<uint8_t>().swap(uiPreviewData);
@@ -478,7 +708,7 @@ struct LiveVideo {
         return true;
     }
 
-    // Never discard the rings or event while the reader is still inside Media Foundation.
+    // Never discard the buffers or event while the reader is still inside Media Foundation.
     // Normal scene changes poll, process teardown joins the worker.
     bool close(DWORD wait=0) {
         stopFlag.store(true);
@@ -493,22 +723,20 @@ struct LiveVideo {
             wakeEvent = nullptr;
         }
         EnterCriticalSection(&frameLock);
-        for (int i = 0; i < 2; ++i) {
-            safeRelease(gpuRing[i]);
-        }
+        safeRelease(gpuFrame);
         std::vector<uint8_t>().swap(cpuPixels);
         std::vector<uint8_t>().swap(previewPx);
         vidW = vidH = previewW = previewH = 0;
         previewSeq = 0;
         usingGpu = false;
         gpuGen = 0;
-        readIdx = 0;
         LeaveCriticalSection(&frameLock);
         uiPreviewBmp.reset();
         std::vector<uint8_t>().swap(uiPreviewData);
         uiPreviewW = uiPreviewH = 0;
         uiPreviewSeq = 0;
         path.clear();
+        nativeScene = false;
         frameSeq.store(0);
         failedFlag.store(false);
         return true;
@@ -522,18 +750,20 @@ struct LiveVideo {
 
         bool ok = false;
         if (!TryEnterCriticalSection(&frameLock)) return false;
-        int idx = readIdx;
         int w = vidW, h = vidH;
         if (w > 0 && h > 0) {
-            if (usingGpu && gpuRing[idx] && gpuGen == compositor.deviceGen) {
-                ok = wc.presentMediaTexture(hwnd, gpuRing[idx], 0, w, h, screenW, screenH);
+            if (usingGpu && gpuFrame && compositor.ready && gpuGen == compositor.deviceGen) {
+                ok = wc.presentMediaTexture(hwnd, gpuFrame, 0, w, h, screenW, screenH);
             } else if (!usingGpu && cpuPixels.size()==size_t(w)*h*4) {
                 ok = wc.presentMediaBgra(hwnd, cpuPixels.data(), w, h, w * 4, screenW, screenH);
             }
         }
         LeaveCriticalSection(&frameLock);
 
-        if (ok) lastSeq = cur;
+        if (ok) {
+            lastSeq = cur;
+            presentedFrames.fetch_add(1, std::memory_order_relaxed);
+        }
         return ok;
     }
 
@@ -554,7 +784,10 @@ struct LiveVideo {
         }
         LeaveCriticalSection(&frameLock);
 
-        if (ok) lastSeq = cur;
+        if (ok) {
+            lastSeq = cur;
+            presentedFrames.fetch_add(1, std::memory_order_relaxed);
+        }
         return ok;
     }
 
@@ -566,6 +799,10 @@ struct LiveVideo {
 
         if (!TryEnterCriticalSection(&frameLock)) return uiPreviewBmp.get();
         if (previewW > 0 && previewH > 0 && previewSeq > 0 && !previewPx.empty()) {
+            if (uiPreviewSeq == previewSeq && uiPreviewBmp) {
+                LeaveCriticalSection(&frameLock);
+                return uiPreviewBmp.get();
+            }
             if (uiPreviewW != previewW || uiPreviewH != previewH || !uiPreviewBmp) {
                 uiPreviewBmp.reset();
                 uiPreviewW = previewW;
@@ -576,22 +813,17 @@ struct LiveVideo {
             }
             if (previewPx.size() == uiPreviewData.size()) {
                 memcpy(uiPreviewData.data(), previewPx.data(), uiPreviewData.size());
-                uiPreviewSeq = cur;
+                uiPreviewSeq = previewSeq;
             }
         } else if (!usingGpu && vidW > 0 && vidH > 0 && cpuPixels.size()==size_t(vidW)*vidH*4) {
             int dw = 0, dh = 0;
-            std::vector<uint8_t> tmp;
-            downsampleBgraOpaque(cpuPixels.data(), vidW * 4, vidW, vidH, tmp, dw, dh, 1280);
-            if (dw > 0 && dh > 0 && !tmp.empty()) {
-                if (uiPreviewW != dw || uiPreviewH != dh || !uiPreviewBmp) {
-                    uiPreviewBmp.reset();
-                    uiPreviewW = dw;
-                    uiPreviewH = dh;
-                    uiPreviewData.resize(tmp.size());
-                    uiPreviewBmp.reset(new Bitmap(uiPreviewW, uiPreviewH, uiPreviewW * 4,
-                                                  PixelFormat32bppPARGB, uiPreviewData.data()));
-                }
-                memcpy(uiPreviewData.data(), tmp.data(), tmp.size());
+            // A paused CPU frame has no preview yet. Reuse the UI storage directly.
+            uiPreviewBmp.reset();
+            downsampleBgraOpaqueScan0(cpuPixels.data(), vidW * 4, vidW, vidH, uiPreviewData, dw, dh, 1280);
+            if (dw > 0 && dh > 0 && !uiPreviewData.empty()) {
+                uiPreviewW = dw;
+                uiPreviewH = dh;
+                uiPreviewBmp.reset(new Bitmap(dw, dh, dw * 4, PixelFormat32bppPARGB, uiPreviewData.data()));
                 uiPreviewSeq = cur;
             }
         }
@@ -622,7 +854,7 @@ private:
     bool waitIfPaused() {
         while (pausedFlag.load() && !stopFlag.load()) {
             if (wakeEvent)
-                WaitForSingleObject(wakeEvent, 200);
+                WaitForSingleObject(wakeEvent, INFINITE);
             else
                 Sleep(50);
         }
@@ -686,7 +918,7 @@ private:
         const int cw = int(canvasW), ch = int(canvasH);
         const size_t canvasBytes = size_t(cw) * size_t(ch) * 4;
         std::vector<uint8_t> canvas(canvasBytes, 0);
-        std::vector<uint8_t> prevCanvas(canvasBytes, 0);
+        std::vector<uint8_t> prevCanvas; // Needed only for GIF Restore Previous frames.
         auto fillOpaqueBlack = [&](std::vector<uint8_t> &buf) {
             uint32_t *px = reinterpret_cast<uint32_t *>(buf.data());
             std::fill(px, px + size_t(cw) * size_t(ch), 0xFF000000u);
@@ -694,6 +926,8 @@ private:
         fillOpaqueBlack(canvas);
         std::vector<uint8_t> framePx;
 
+        MediaCadence cadence;
+        LONGLONG pts = 0;
         UINT frame = 0;
         while (!stopFlag.load()) {
             if (frame == 0) fillOpaqueBlack(canvas);
@@ -744,20 +978,22 @@ private:
                                 }
                             }
 
-                            EnterCriticalSection(&frameLock);
-                            int wi = 1 - readIdx;
-                            usingGpu = false;
-                            vidW = cw;
-                            vidH = ch;
-                            cpuPixels = canvas;
-                            if (wantPreview.load()) {
-                                downsampleBgraOpaque(cpuPixels.data(), cw * 4, cw, ch, previewPx,
-                                                     previewW, previewH, 1280);
-                                previewSeq = frameSeq.load() + 1;
+                            decodedFrames.fetch_add(1, std::memory_order_relaxed);
+                            if (cadence.accept(pts, maxFps.load())) {
+                                EnterCriticalSection(&frameLock);
+                                usingGpu = false;
+                                vidW = cw;
+                                vidH = ch;
+                                if (!previewOnly) cpuPixels = canvas;
+                                if (wantPreview.load()) {
+                                    downsampleBgraOpaqueScan0(canvas.data(), cw * 4, cw, ch, previewPx,
+                                                              previewW, previewH, 1280);
+                                    previewSeq = frameSeq.load() + 1;
+                                }
+                                LeaveCriticalSection(&frameLock);
+                                publishedFrames.fetch_add(1, std::memory_order_relaxed);
+                                frameSeq.fetch_add(1);
                             }
-                            readIdx = wi;
-                            LeaveCriticalSection(&frameLock);
-                            frameSeq.fetch_add(1);
                         }
                     }
                     conv->Release();
@@ -769,6 +1005,8 @@ private:
                     break;
                 }
                 DWORD delayMs = rawDelay <= 1 ? 100u : DWORD(std::clamp<UINT>(rawDelay * 10u, 20u, 5000u));
+                sourceFps.store(std::clamp<int>(int(1000 / std::max<DWORD>(16, delayMs)), 5, 60), std::memory_order_relaxed);
+                pts += LONGLONG(delayMs) * 10000;
                 waitMs(delayMs);
                 if (!waitIfPaused()) break;
 
@@ -823,6 +1061,8 @@ private:
             }
         }
 
+        MediaCadence cadence;
+        LONGLONG pts = 0;
         Bitmap scratch(w, h, PixelFormat32bppPARGB);
         UINT frame = 0;
         while (!stopFlag.load()) {
@@ -834,28 +1074,33 @@ private:
             }
             BitmapData bd{};
             Rect rc(0, 0, w, h);
-            if (scratch.LockBits(&rc, ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Ok) {
+            decodedFrames.fetch_add(1, std::memory_order_relaxed);
+            if (cadence.accept(pts, maxFps.load()) &&
+                scratch.LockBits(&rc, ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Ok) {
                 EnterCriticalSection(&frameLock);
-                int wi = 1 - readIdx;
                 usingGpu = false;
                 vidW = w;
                 vidH = h;
-                cpuPixels.resize(size_t(w) * size_t(h) * 4);
-                copyBgrxToBgraOpaque(static_cast<const uint8_t *>(bd.Scan0), int(bd.Stride),
-                                     cpuPixels.data(), w, h);
+                const auto *pixels = static_cast<const uint8_t *>(bd.Scan0);
+                if (!previewOnly) {
+                    cpuPixels.resize(size_t(w) * size_t(h) * 4);
+                    copyBgrxToBgraOpaqueScan0(pixels, int(bd.Stride), cpuPixels.data(), w, h);
+                }
                 if (wantPreview.load()) {
-                    downsampleBgraOpaque(cpuPixels.data(), w * 4, w, h, previewPx, previewW, previewH, 1280);
+                    downsampleBgraOpaqueScan0(pixels, int(bd.Stride), w, h, previewPx, previewW, previewH, 1280);
                     previewSeq = frameSeq.load() + 1;
                 }
-                readIdx = wi;
                 LeaveCriticalSection(&frameLock);
                 frameSeq.fetch_add(1);
+                publishedFrames.fetch_add(1, std::memory_order_relaxed);
                 scratch.UnlockBits(&bd);
             }
             if (count <= 1) {
                 while (!stopFlag.load()) waitMs(250);
                 break;
             }
+            pts += LONGLONG(delays[frame]) * 10000;
+            sourceFps.store(std::clamp(int(1000 / delays[frame]), 5, 60));
             waitMs(delays[frame]);
             if (!waitIfPaused()) break;
             frame = (frame + 1) % count;
@@ -863,7 +1108,7 @@ private:
     }
 
     bool openReader(IMFSourceReader *&reader, IMFDXGIDeviceManager *&mgr,
-                    bool &isHw, UINT32 &w, UINT32 &h, LONG &defStride, double &frameDurMs) {
+                    bool &isHw, UINT32 &w, UINT32 &h, LONG &defStride, double &frameDurMs, bool native) {
         reader = nullptr;
         mgr = nullptr;
         isHw = false;
@@ -872,15 +1117,19 @@ private:
         frameDurMs = 33.333;
 
         // 1. Try Hardware DXVA + D3D11 Video Processor zero-copy path first.
-        if (allowHardware && compositor.ready && compositor.videoSupport && compositor.dev &&
-            videoRuntime.fnCreateDXGIDeviceManager) {
+        if (allowHardware && !hardwareFailed && videoRuntime.fnCreateDXGIDeviceManager) {
             UINT resetTok = 0;
             if (SUCCEEDED(videoRuntime.fnCreateDXGIDeviceManager(&resetTok, &mgr)) && mgr) {
-                HRESULT hr = mgr->ResetDevice(compositor.dev, resetTok);
+                HRESULT hr = E_FAIL;
+                {
+                    GpuGuard lock(&compositor.gpuLock);
+                    if (compositor.ready && compositor.videoSupport && compositor.dev)
+                        hr = mgr->ResetDevice(compositor.dev, resetTok);
+                }
                 if (SUCCEEDED(hr)) {
                     IMFAttributes *attrs = nullptr;
                     if (SUCCEEDED(videoRuntime.fnCreateAttributes(&attrs, 4)) && attrs) {
-                        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+                        if (!native) attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
                         attrs->SetUINT32(MF_LOW_LATENCY, TRUE); // Bound decoded frames queued ahead of the wallpaper clock.
                         attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
                         attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, mgr);
@@ -891,9 +1140,10 @@ private:
                         reader->SetStreamSelection(DWORD(MF_SOURCE_READER_ALL_STREAMS), FALSE);
                         reader->SetStreamSelection(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
                         IMFMediaType *outType = nullptr;
-                        if (SUCCEEDED(videoRuntime.fnCreateMediaType(&outType)) && outType) {
+                        hr = videoRuntime.fnCreateMediaType(&outType);
+                        if (SUCCEEDED(hr) && outType) {
                             outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                            outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_ARGB32);
+                            outType->SetGUID(MF_MT_SUBTYPE, native ? MFVideoFormat_NV12 : MFVideoFormat_ARGB32);
                             hr = reader->SetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
                                                              nullptr, outType);
                             outType->Release();
@@ -914,6 +1164,7 @@ private:
         }
 
         // 2. Fallback to fast CPU video-processing path if hardware path wasn't available.
+        if (native && !reader) return false;
         if (!reader) {
             IMFAttributes *attrs = nullptr;
             if (FAILED(videoRuntime.fnCreateAttributes(&attrs, 2)) || !attrs) return false;
@@ -947,13 +1198,21 @@ private:
         IMFMediaType *cur = nullptr;
         if (SUCCEEDED(reader->GetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur)) && cur) {
             MFGetAttributeSize(cur, MF_MT_FRAME_SIZE, &w, &h);
+            GUID subtype{};
+            if (native && (FAILED(cur->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != MFVideoFormat_NV12)) {
+                cur->Release();
+                safeRelease(reader);
+                safeRelease(mgr);
+                return false;
+            }
             UINT32 num = 30, den = 1;
             if (SUCCEEDED(MFGetAttributeRatio(cur, MF_MT_FRAME_RATE, &num, &den)) && num > 0 && den > 0) {
-                double fps = std::clamp(double(num) / double(den), 5.0, 120.0);
+                double fps = std::clamp(double(num) / double(den), 5.0, 240.0);
                 frameDurMs = 1000.0 / fps;
+                sourceFps.store(int(lround(fps)), std::memory_order_relaxed);
             }
             UINT32 rs = 0;
-            if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &rs)))
+            if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &rs)) && rs != 0)
                 defStride = LONG(rs);
             else
                 defStride = LONG(w) * 4;
@@ -970,15 +1229,63 @@ private:
     void runMfLoop() {
         IMFSourceReader *reader = nullptr;
         IMFDXGIDeviceManager *mgr = nullptr;
-        ID3D11Texture2D *stagingTex = nullptr;
+        ID3D11Texture2D *stagingTex[2] = {nullptr, nullptr};
+        bool stagingReady[2] = {false, false};
+        int stagingWriteIdx = 0;
         UINT32 stagingW = 0, stagingH = 0;
+        std::vector<uint8_t> stagingRaw;
+        bool gpuBindRt = false;
         bool isHw = false;
         UINT32 w = 0, h = 0;
         LONG defStride = 0;
         double frameDurMs = 33.333;
-        uint32_t openedGen = compositor.deviceGen;
+        auto generation = [] {
+            GpuGuard lock(&compositor.gpuLock);
+            return compositor.deviceGen;
+        };
+        uint32_t openedGen = 0;
+        bool hwFallbackFromDeviceLost = false;
+        uint32_t deviceLostFallbackGen = 0;
 
-        if (!openReader(reader, mgr, isHw, w, h, defStride, frameDurMs)) {
+        bool native = nativeScene;
+        NativeVideoBlit blit;
+        auto releaseStaging = [&]() {
+            safeRelease(stagingTex[0]);
+            safeRelease(stagingTex[1]);
+            stagingReady[0] = stagingReady[1] = false;
+            stagingWriteIdx = 0;
+            stagingW = stagingH = 0;
+            std::vector<uint8_t>().swap(stagingRaw);
+        };
+        int consecutiveEos = 0;
+        int consecutiveNull = 0;
+        auto reopen = [&]() {
+            blit.reset();
+            releaseStaging();
+            safeRelease(reader);
+            safeRelease(mgr);
+            EnterCriticalSection(&frameLock);
+            safeRelease(gpuFrame);
+            usingGpu = false;
+            gpuGen = 0;
+            LeaveCriticalSection(&frameLock);
+            gpuBindRt = false;
+            consecutiveEos = 0;
+            consecutiveNull = 0;
+            openedGen = generation();
+            if (native) {
+                if (openReader(reader, mgr, isHw, w, h, defStride, frameDurMs, true) &&
+                    isHw && w == 1920 && (h == 1080 || h == 1088)) {
+                    h = 1080;
+                    return true;
+                }
+                safeRelease(reader);
+                safeRelease(mgr);
+                native = false;
+            }
+            return openReader(reader, mgr, isHw, w, h, defStride, frameDurMs, false);
+        };
+        if (!reopen()) {
             failedFlag.store(true);
             return;
         }
@@ -986,34 +1293,99 @@ private:
         LARGE_INTEGER qpcFreq{}, anchorQpc{};
         QueryPerformanceFrequency(&qpcFreq);
         bool hasAnchor = false;
+        MediaCadence cadence;
         LONGLONG anchorPts = 0;
-        int emptyEos = 0;
         uint64_t lastPreviewTick = 0;
 
         while (!stopFlag.load()) {
             // Handle GPU device-lost recovery seamlessly if compositor recreated D3D11 device.
-            if (isHw && openedGen != compositor.deviceGen) {
-                safeRelease(stagingTex);
-                stagingW = stagingH = 0;
-                safeRelease(reader);
-                safeRelease(mgr);
-                EnterCriticalSection(&frameLock);
-                safeRelease(gpuRing[0]);
-                safeRelease(gpuRing[1]);
-                usingGpu = false;
-                LeaveCriticalSection(&frameLock);
-                openedGen = compositor.deviceGen;
-                if (!openReader(reader, mgr, isHw, w, h, defStride, frameDurMs)) {
-                    failedFlag.store(true);
-                    break;
+            const uint32_t curGen = generation();
+            if (isHw && openedGen != curGen) {
+                bool compReady = false;
+                {
+                    GpuGuard lock(&compositor.gpuLock);
+                    compReady = compositor.ready && !compositor.isDeviceLost();
                 }
-                hasAnchor = false;
+                if (compReady) {
+                    if (!reopen()) {
+                        failedFlag.store(true);
+                        break;
+                    }
+                    hasAnchor = false;
+                    cadence = {};
+                } else {
+                    // Compositor torn down (e.g. mid-TDR); wait up to ~5s for new device before temporary CPU fallback.
+                    const uint64_t deadline = GetTickCount64() + 5000;
+                    bool recovered = false;
+                    while (!stopFlag.load() && GetTickCount64() < deadline) {
+                        uint32_t gNow = 0;
+                        bool readyNow = false;
+                        {
+                            GpuGuard lock(&compositor.gpuLock);
+                            gNow = compositor.deviceGen;
+                            readyNow = compositor.ready && !compositor.isDeviceLost();
+                        }
+                        if (gNow != openedGen && readyNow) {
+                            recovered = true;
+                            break;
+                        }
+                        waitMs(50);
+                    }
+                    if (stopFlag.load()) break;
+                    if (recovered) {
+                        if (!reopen()) {
+                            failedFlag.store(true);
+                            break;
+                        }
+                        hasAnchor = false;
+                        cadence = {};
+                    } else {
+                        hwFallbackFromDeviceLost = true;
+                        deviceLostFallbackGen = generation();
+                        hardwareFailed = true;
+                        native = false;
+                        bool reopened = reopen();
+                        hardwareFailed = false;
+                        if (!reopened) {
+                            failedFlag.store(true);
+                            break;
+                        }
+                        hasAnchor = false;
+                        cadence = {};
+                    }
+                }
+            } else if (!isHw && hwFallbackFromDeviceLost && allowHardware && curGen != deviceLostFallbackGen) {
+                // Re-attempt HW decode once compositor advances to a healthy new deviceGen.
+                bool compReady = false;
+                {
+                    GpuGuard lock(&compositor.gpuLock);
+                    compReady = compositor.ready && !compositor.isDeviceLost();
+                }
+                if (compReady) {
+                    hwFallbackFromDeviceLost = false;
+                    hardwareFailed = false;
+                    native = nativeScene;
+                    if (!reopen()) {
+                        failedFlag.store(true);
+                        break;
+                    }
+                    hasAnchor = false;
+                    cadence = {};
+                }
             }
 
-            // Wait while paused (after decoding frame 0 so poster/first frame is always ready).
-            if (frameSeq.load() > 0 && pausedFlag.load()) {
-                if (!waitIfPaused()) break;
-                hasAnchor = false; // re-anchor wall clock on resume
+            // Preview may close while Eco has already suspended decoding.
+            if ((stagingTex[0] || stagingTex[1] || !stagingRaw.empty()) && !wantPreview.load()) {
+                releaseStaging();
+            }
+            if (!stopFlag.load() && frameSeq.load() > 0 && pausedFlag.load()) {
+                if (wakeEvent)
+                    WaitForSingleObject(wakeEvent, INFINITE);
+                else
+                    Sleep(50);
+                hasAnchor = false;
+                cadence = {};
+                continue;
             }
 
             DWORD si = 0, flags = 0;
@@ -1022,15 +1394,54 @@ private:
             HRESULT hr = reader->ReadSample(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, &si, &flags, &ts, &smp);
             if (FAILED(hr)) {
                 safeRelease(smp);
-                // If hardware reader failed mid-stream, drop to CPU reader once before failing.
+                // If hardware reader hit a transient D3D device-lost during TDR/Alt+Tab, poll up to ~5s
+                // for compositor recovery without poisoning hardwareFailed permanently.
+                bool lost = false;
                 if (isHw) {
-                    allowHardware = false;
-                    safeRelease(stagingTex);
-                    stagingW = stagingH = 0;
-                    safeRelease(reader);
-                    safeRelease(mgr);
-                    if (openReader(reader, mgr, isHw, w, h, defStride, frameDurMs)) {
+                    GpuGuard lock(&compositor.gpuLock);
+                    lost = !compositor.ready || compositor.isDeviceLost(hr);
+                }
+                if (lost) {
+                    const uint64_t deadline = GetTickCount64() + 5000;
+                    bool recovered = false;
+                    while (!stopFlag.load() && GetTickCount64() < deadline) {
+                        uint32_t gNow = 0;
+                        bool readyNow = false;
+                        {
+                            GpuGuard lock(&compositor.gpuLock);
+                            gNow = compositor.deviceGen;
+                            readyNow = compositor.ready && !compositor.isDeviceLost();
+                        }
+                        if (gNow != openedGen && readyNow) {
+                            recovered = true;
+                            break;
+                        }
+                        waitMs(50);
+                    }
+                    if (stopFlag.load()) break;
+                    if (recovered) continue;
+                    // Still lost after ~5s wait: temporary CPU fallback without poisoning hardwareFailed.
+                    hwFallbackFromDeviceLost = true;
+                    deviceLostFallbackGen = generation();
+                    hardwareFailed = true;
+                    native = false;
+                    bool reopened = reopen();
+                    hardwareFailed = false;
+                    if (reopened) {
                         hasAnchor = false;
+                        cadence = {};
+                        continue;
+                    }
+                    failedFlag.store(true);
+                    break;
+                }
+                // Fall back once per path: native NV12 -> MF ARGB -> CPU.
+                if (isHw) {
+                    if (native) native = false;
+                    else hardwareFailed = true;
+                    if (reopen()) {
+                        hasAnchor = false;
+                        cadence = {};
                         continue;
                     }
                 }
@@ -1040,17 +1451,61 @@ private:
 
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
                 IMFMediaType *cur = nullptr;
+                GUID type{};
+                UINT32 nw = 0, nh = 0;
+                LONG newStride = 0;
+                bool gotType = false;
                 if (SUCCEEDED(reader->GetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur)) && cur) {
-                    MFGetAttributeSize(cur, MF_MT_FRAME_SIZE, &w, &h);
-                    UINT32 rs = 0;
-                    if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &rs))) defStride = LONG(rs);
+                    if (SUCCEEDED(MFGetAttributeSize(cur, MF_MT_FRAME_SIZE, &nw, &nh))) {
+                        gotType = true;
+                        cur->GetGUID(MF_MT_SUBTYPE, &type);
+                        UINT32 rs = 0;
+                        if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &rs)) && rs != 0)
+                            newStride = LONG(rs);
+                        else
+                            newStride = LONG(nw) * 4;
+                        UINT32 num = 30, den = 1;
+                        if (SUCCEEDED(MFGetAttributeRatio(cur, MF_MT_FRAME_RATE, &num, &den)) && num > 0 && den > 0) {
+                            double fps = std::clamp(double(num) / double(den), 5.0, 240.0);
+                            frameDurMs = 1000.0 / fps;
+                            sourceFps.store(int(lround(fps)), std::memory_order_relaxed);
+                        }
+                    }
                     cur->Release();
+                }
+                if (!gotType || nw == 0 || nh == 0 || nw > 8192 || nh > 8192) {
+                    safeRelease(smp);
+                    if (native) {
+                        native = false;
+                        if (reopen()) {
+                            hasAnchor = false;
+                            cadence = {};
+                            continue;
+                        }
+                    }
+                    failedFlag.store(true);
+                    break;
+                }
+                w = nw;
+                h = nh;
+                defStride = newStride;
+                if (native) {
+                    if (type == MFVideoFormat_NV12 && w == 1920 && (h == 1080 || h == 1088)) {
+                        h = 1080;
+                    } else {
+                        safeRelease(smp);
+                        native = false;
+                        if (!reopen()) { failedFlag.store(true); break; }
+                        hasAnchor = false;
+                        cadence = {};
+                        continue;
+                    }
                 }
             }
 
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
                 safeRelease(smp);
-                if (frameSeq.load() == 0 && ++emptyEos >= 3) {
+                if (++consecutiveEos >= 3) {
                     failedFlag.store(true);
                     break;
                 }
@@ -1058,14 +1513,33 @@ private:
                 PropVariantInit(&pos);
                 pos.vt = VT_I8;
                 pos.hVal.QuadPart = 0;
-                reader->SetCurrentPosition(GUID_NULL, pos);
+                HRESULT hrSeek = reader->SetCurrentPosition(GUID_NULL, pos);
                 PropVariantClear(&pos);
+                cadence = {};
                 hasAnchor = false;
+                if (FAILED(hrSeek)) {
+                    waitMs(DWORD(50 * consecutiveEos));
+                    if (consecutiveEos >= 2) {
+                        failedFlag.store(true);
+                        break;
+                    }
+                } else if (consecutiveEos > 1) {
+                    waitMs(50);
+                }
                 continue;
             }
 
-            if (!smp) continue;
-            emptyEos = 0;
+            if (!smp) {
+                if (++consecutiveNull > 4) waitMs(16);
+                if (consecutiveNull >= 64) {
+                    failedFlag.store(true);
+                    break;
+                }
+                continue;
+            }
+            consecutiveEos = 0;
+            consecutiveNull = 0;
+            decodedFrames.fetch_add(1, std::memory_order_relaxed);
 
             // Real-time 1.0x frame pacing based on sample PTS (100ns units).
             LARGE_INTEGER nowQpc{};
@@ -1084,28 +1558,40 @@ private:
                         smp->Release();
                         break;
                     }
+                } else if (wait >= 500.0) {
+                    // Large forward PTS jump (VFR / discontinuity): sleep one nominal frame and re-anchor.
+                    waitMs(DWORD(std::clamp(frameDurMs, 4.0, 100.0)));
+                    if (stopFlag.load()) {
+                        smp->Release();
+                        break;
+                    }
+                    QueryPerformanceCounter(&anchorQpc);
+                    anchorPts = ts;
                 } else if (wait < -250.0) {
                     // Resync clock after hiccup or sleep
                     anchorQpc = nowQpc;
                     anchorPts = ts;
                 }
             } else {
-                waitMs(DWORD(std::clamp(frameDurMs, 10.0, 100.0)));
+                waitMs(DWORD(std::clamp(frameDurMs, 4.0, 100.0)));
                 if (stopFlag.load()) {
                     smp->Release();
                     break;
                 }
             }
 
-            // Copy decoded frame into double-buffered ring
-            if (stagingTex && !wantPreview.load()) {
-                safeRelease(stagingTex);
-                stagingW=stagingH=0;
+            if (!cadence.accept(ts, maxFps.load())) {
+                smp->Release();
+                continue;
             }
-            bool stored = false;
+
+            // Copy the newest frame for the compositor
+            bool stored = false, staleDevice = false;
             bool needPreview = wantPreview.load() && (GetTickCount64() - lastPreviewTick >= 30 || frameSeq.load() == 0);
 
-            if (isHw && compositor.ready && compositor.dev && compositor.ctx && openedGen == compositor.deviceGen) {
+            if (isHw) {
+                int mapIdx = -1;
+                UINT32 mapW = 0, mapH = 0;
                 IMFMediaBuffer *buf = nullptr;
                 if (SUCCEEDED(smp->GetBufferByIndex(0, &buf)) && buf) {
                     IMFDXGIBuffer *db = nullptr;
@@ -1116,37 +1602,52 @@ private:
                         if (SUCCEEDED(db->GetResource(IID_PPV_ARGS(&srcTex))) && srcTex) {
                             D3D11_TEXTURE2D_DESC sd{};
                             srcTex->GetDesc(&sd);
-                            if (sd.Format == DXGI_FORMAT_B8G8R8A8_UNORM && sd.Width >= w && sd.Height >= h) {
-                                EnterCriticalSection(&frameLock);
-                                int wi = 1 - readIdx;
-                                // Reallocate GPU ring if dimensions changed
-                                if (!gpuRing[wi] || vidW != int(w) || vidH != int(h) || gpuGen != openedGen) {
-                                    safeRelease(gpuRing[0]);
-                                    safeRelease(gpuRing[1]);
-                                    D3D11_TEXTURE2D_DESC td{};
-                                    td.Width = w;
-                                    td.Height = h;
-                                    td.MipLevels = 1;
-                                    td.ArraySize = 1;
-                                    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                                    td.SampleDesc.Count = 1;
-                                    td.Usage = D3D11_USAGE_DEFAULT;
-                                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                                    GpuGuard gg(&compositor.gpuLock);
-                                    compositor.dev->CreateTexture2D(&td, nullptr, &gpuRing[0]);
-                                    compositor.dev->CreateTexture2D(&td, nullptr, &gpuRing[1]);
-                                    gpuGen = openedGen;
-                                }
-                                if (gpuRing[wi]) {
-                                    D3D11_BOX sbox{0, 0, 0, w, h, 1};
-                                    {
-                                        GpuGuard gg(&compositor.gpuLock);
-                                        compositor.ctx->CopySubresourceRegion(
-                                            gpuRing[wi], 0, 0, 0, 0, srcTex, subIdx, &sbox);
-                                        // Only do CPU staging readback when Studio/Stage actively needs a preview!
-                                        if (needPreview && wantPreview.load()) {
-                                            if (!stagingTex || stagingW != w || stagingH != h) {
-                                                safeRelease(stagingTex);
+                            const bool isRgbx = !native && sd.Format == DXGI_FORMAT_B8G8R8X8_UNORM;
+                            const bool fmtOk = native
+                                ? (sd.Format == DXGI_FORMAT_NV12)
+                                : (sd.Format == DXGI_FORMAT_B8G8R8A8_UNORM || isRgbx);
+                            if (fmtOk && sd.Width >= w && sd.Height >= h) {
+                                const bool needRt = native || isRgbx;
+                                {
+                                    GpuGuard frame(&frameLock);
+                                    GpuGuard gpu(&compositor.gpuLock);
+                                    if (!compositor.ready || !compositor.dev || !compositor.ctx ||
+                                        openedGen != compositor.deviceGen) {
+                                        // Discard the old device's sample. Reopen on the next iteration.
+                                        staleDevice = true;
+                                    } else if (!gpuFrame || vidW != int(w) || vidH != int(h) ||
+                                               gpuGen != openedGen || gpuBindRt != needRt) {
+                                        blit.reset();
+                                        safeRelease(gpuFrame);
+                                        D3D11_TEXTURE2D_DESC td{};
+                                        td.Width = w;
+                                        td.Height = h;
+                                        td.MipLevels = 1;
+                                        td.ArraySize = 1;
+                                        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                                        td.SampleDesc.Count = 1;
+                                        td.Usage = D3D11_USAGE_DEFAULT;
+                                        td.BindFlags = needRt ? D3D11_BIND_RENDER_TARGET : D3D11_BIND_SHADER_RESOURCE;
+                                        compositor.dev->CreateTexture2D(&td, nullptr, &gpuFrame);
+                                        gpuGen = openedGen;
+                                        gpuBindRt = needRt;
+                                    }
+                                    if (!staleDevice && gpuFrame) {
+                                        D3D11_BOX sbox{0, 0, 0, w, h, 1};
+                                        if (native) {
+                                            stored = blit.convert(srcTex, subIdx, gpuFrame, sourceFps.load());
+                                        } else if (isRgbx) {
+                                            stored = blit.convert(srcTex, subIdx, gpuFrame, sourceFps.load(),
+                                                                  w, h, true);
+                                        } else {
+                                            compositor.ctx->CopySubresourceRegion(
+                                                gpuFrame, 0, 0, 0, 0, srcTex, subIdx, &sbox);
+                                            stored = true;
+                                        }
+                                        // Enqueue non-blocking GPU->staging copy into ping-pong slot; map previous slot outside frameLock.
+                                        if (stored && needPreview && wantPreview.load()) {
+                                            if (!stagingTex[0] || !stagingTex[1] || stagingW != w || stagingH != h) {
+                                                releaseStaging();
                                                 D3D11_TEXTURE2D_DESC st{};
                                                 st.Width = w;
                                                 st.Height = h;
@@ -1156,33 +1657,86 @@ private:
                                                 st.SampleDesc.Count = 1;
                                                 st.Usage = D3D11_USAGE_STAGING;
                                                 st.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                                                if (SUCCEEDED(compositor.dev->CreateTexture2D(&st, nullptr, &stagingTex))) {
+                                                if (SUCCEEDED(compositor.dev->CreateTexture2D(&st, nullptr, &stagingTex[0])) &&
+                                                    SUCCEEDED(compositor.dev->CreateTexture2D(&st, nullptr, &stagingTex[1]))) {
                                                     stagingW = w;
                                                     stagingH = h;
+                                                } else {
+                                                    releaseStaging();
                                                 }
                                             }
-                                            if (stagingTex) {
+                                            if (stagingTex[stagingWriteIdx]) {
                                                 compositor.ctx->CopySubresourceRegion(
-                                                    stagingTex, 0, 0, 0, 0, srcTex, subIdx, &sbox);
-                                                D3D11_MAPPED_SUBRESOURCE map{};
-                                                if (SUCCEEDED(compositor.ctx->Map(stagingTex, 0, D3D11_MAP_READ, 0, &map))) {
-                                                    downsampleBgraOpaque(static_cast<const uint8_t *>(map.pData),
-                                                                         int(map.RowPitch), int(w), int(h),
-                                                                         previewPx, previewW, previewH, 1280);
-                                                    compositor.ctx->Unmap(stagingTex, 0);
-                                                    previewSeq = frameSeq.load() + 1;
-                                                    lastPreviewTick = GetTickCount64();
+                                                    stagingTex[stagingWriteIdx], 0, 0, 0, 0, gpuFrame, 0, &sbox);
+                                                stagingReady[stagingWriteIdx] = true;
+                                                const int readIdx = stagingWriteIdx ^ 1;
+                                                if (stagingReady[readIdx] && stagingTex[readIdx]) {
+                                                    mapIdx = readIdx;
+                                                    mapW = w;
+                                                    mapH = h;
                                                 }
+                                                stagingWriteIdx = readIdx;
+                                            }
+                                        }
+                                        usingGpu = stored;
+                                        vidW = int(w);
+                                        vidH = int(h);
+                                    }
+                                }
+
+                                // Non-blocking readback of the previous ping-pong staging slot outside frameLock,
+                                // releasing gpuLock before CPU downsampling.
+                                if (mapIdx >= 0 && !staleDevice && wantPreview.load()) {
+                                    bool gotRaw = false;
+                                    {
+                                        GpuGuard gpu(&compositor.gpuLock);
+                                        if (compositor.ready && compositor.ctx && openedGen == compositor.deviceGen &&
+                                            stagingTex[mapIdx] && stagingW == mapW && stagingH == mapH) {
+                                            D3D11_MAPPED_SUBRESOURCE map{};
+                                            HRESULT mhr = compositor.ctx->Map(
+                                                stagingTex[mapIdx], 0, D3D11_MAP_READ,
+                                                D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+                                            if (SUCCEEDED(mhr) && map.pData) {
+                                                const size_t rowBytes = size_t(mapW) * 4;
+                                                const size_t totalBytes = rowBytes * size_t(mapH);
+                                                if (map.RowPitch >= rowBytes) {
+                                                    stagingRaw.resize(totalBytes);
+                                                    const auto *srcRows = static_cast<const uint8_t *>(map.pData);
+                                                    if (map.RowPitch == rowBytes) {
+                                                        memcpy(stagingRaw.data(), srcRows, totalBytes);
+                                                    } else {
+                                                        for (UINT32 y = 0; y < mapH; ++y) {
+                                                            memcpy(stagingRaw.data() + size_t(y) * rowBytes,
+                                                                   srcRows + size_t(y) * size_t(map.RowPitch),
+                                                                   rowBytes);
+                                                        }
+                                                    }
+                                                    gotRaw = true;
+                                                }
+                                                compositor.ctx->Unmap(stagingTex[mapIdx], 0);
+                                                stagingReady[mapIdx] = false;
+                                            } else if (mhr != DXGI_ERROR_WAS_STILL_DRAWING) {
+                                                stagingReady[mapIdx] = false;
                                             }
                                         }
                                     }
-                                    usingGpu = true;
-                                    vidW = int(w);
-                                    vidH = int(h);
-                                    readIdx = wi;
-                                    stored = true;
+                                    if (gotRaw && wantPreview.load()) {
+                                        std::vector<uint8_t> localPreview;
+                                        int lpW = 0, lpH = 0;
+                                        downsampleBgraOpaqueScan0(stagingRaw.data(), int(mapW) * 4, int(mapW), int(mapH),
+                                                                  localPreview, lpW, lpH, 1280);
+                                        if (lpW > 0 && lpH > 0 && !localPreview.empty()) {
+                                            GpuGuard frame(&frameLock);
+                                            if (wantPreview.load()) {
+                                                previewPx.swap(localPreview);
+                                                previewW = lpW;
+                                                previewH = lpH;
+                                                previewSeq = frameSeq.load() + 1;
+                                                lastPreviewTick = GetTickCount64();
+                                            }
+                                        }
+                                    }
                                 }
-                                LeaveCriticalSection(&frameLock);
                             }
                             srcTex->Release();
                         }
@@ -1192,38 +1746,71 @@ private:
                 }
             }
 
+            if (staleDevice) {
+                smp->Release();
+                continue;
+            }
+            // A raw NV12 buffer must never enter the packed RGB fallback.
+            if (native && !stored) {
+                smp->Release();
+                native = false;
+                if (!reopen()) { failedFlag.store(true); break; }
+                hasAnchor = false;
+                cadence = {};
+                continue;
+            }
             if (!stored) {
                 IMFMediaBuffer *buf = nullptr;
                 if (SUCCEEDED(smp->ConvertToContiguousBuffer(&buf)) && buf) {
                     IMF2DBuffer *b2d = nullptr;
                     BYTE *ptr = nullptr;
+                    const uint8_t *scan0 = nullptr;
                     LONG pitch = defStride;
                     bool locked = false;
                     if (SUCCEEDED(buf->QueryInterface(IID_PPV_ARGS(&b2d))) && b2d) {
-                        locked = SUCCEEDED(b2d->Lock2D(&ptr, &pitch)) && ptr != nullptr;
+                        if (SUCCEEDED(b2d->Lock2D(&ptr, &pitch)) && ptr) {
+                            locked = true;
+                            const uint64_t absPitch = pitch < 0 ? uint64_t(-int64_t(pitch)) : uint64_t(pitch);
+                            if (absPitch >= uint64_t(w) * 4) scan0 = ptr;
+                        }
                     } else {
                         DWORD ml = 0, cl = 0;
-                        locked = SUCCEEDED(buf->Lock(&ptr, &ml, &cl)) && ptr != nullptr;
+                        if (SUCCEEDED(buf->Lock(&ptr, &ml, &cl)) && ptr) {
+                            locked = true;
+                            const uint64_t absStride =
+                                defStride < 0 ? uint64_t(-int64_t(defStride)) : uint64_t(defStride);
+                            if (absStride >= uint64_t(w) * 4 && uint64_t(cl) >= absStride * uint64_t(h)) {
+                                scan0 = defStride < 0 ? (ptr + int64_t(absStride) * int64_t(h - 1)) : ptr;
+                                pitch = defStride;
+                            }
+                        }
                     }
                     if (locked) {
-                        EnterCriticalSection(&frameLock);
-                        int wi = 1 - readIdx;
-                        usingGpu = false;
-                        vidW = int(w);
-                        vidH = int(h);
-                        if (!previewOnly) {
-                            cpuPixels.resize(size_t(w) * size_t(h) * 4);
-                            copyBgrxToBgraOpaque(ptr, int(pitch), cpuPixels.data(), int(w), int(h));
+                        if (scan0) {
+                            std::vector<uint8_t> localPreview;
+                            int lpW = 0, lpH = 0;
+                            if (needPreview && wantPreview.load()) {
+                                downsampleBgraOpaqueScan0(scan0, int(pitch), int(w), int(h),
+                                                          localPreview, lpW, lpH, 1280);
+                            }
+                            EnterCriticalSection(&frameLock);
+                            usingGpu = false;
+                            vidW = int(w);
+                            vidH = int(h);
+                            if (!previewOnly) {
+                                cpuPixels.resize(size_t(w) * size_t(h) * 4);
+                                copyBgrxToBgraOpaqueScan0(scan0, int(pitch), cpuPixels.data(), int(w), int(h));
+                            }
+                            if (lpW > 0 && lpH > 0 && !localPreview.empty() && wantPreview.load()) {
+                                previewPx.swap(localPreview);
+                                previewW = lpW;
+                                previewH = lpH;
+                                previewSeq = frameSeq.load() + 1;
+                                lastPreviewTick = GetTickCount64();
+                            }
+                            stored = true;
+                            LeaveCriticalSection(&frameLock);
                         }
-                        if (needPreview && wantPreview.load()) {
-                            downsampleBgraOpaque(ptr, int(pitch), int(w), int(h),
-                                                 previewPx, previewW, previewH, 1280);
-                            previewSeq = frameSeq.load() + 1;
-                            lastPreviewTick = GetTickCount64();
-                        }
-                        readIdx = wi;
-                        stored = true;
-                        LeaveCriticalSection(&frameLock);
                         if (b2d)
                             b2d->Unlock2D();
                         else
@@ -1235,10 +1822,14 @@ private:
             }
 
             smp->Release();
-            if (stored) frameSeq.fetch_add(1);
+            if (stored) {
+                publishedFrames.fetch_add(1, std::memory_order_relaxed);
+                frameSeq.fetch_add(1);
+            }
         }
 
-        safeRelease(stagingTex);
+        blit.reset();
+        releaseStaging();
         safeRelease(reader);
         safeRelease(mgr);
     }
@@ -1273,6 +1864,16 @@ struct VideoManager {
     wstring convertStatusText;
     PendingConvert pendingConvert;
     wstring failedNativePath;
+    wstring deskFailPath;
+    Ticks deskFailRetryAt = 0;
+    int deskFailRetries = 0;
+
+    void clearDeskFailure() {
+        deskFailRetries = 0;
+        deskFailRetryAt = 0;
+        deskFailPath.clear();
+        if (desk.failedFlag.load()) desk.close();
+    }
 
     wstring exeDir() const { return videoExeDir(); }
 
@@ -1341,6 +1942,10 @@ struct VideoManager {
         return L"";
     }
 
+    bool isBundled(int slot, const wstring &path) const {
+        return slot >= 0 && slot < BUILTIN_BG && !path.empty() && path == extractedPaths[slot];
+    }
+
     bool hasVideo(int slot) { return !resolveSlotPath(slot).empty(); }
 
     bool isConverting() const { return convertingFlag.load(); }
@@ -1392,6 +1997,19 @@ struct VideoManager {
         return posters[slot].get();
     }
 
+    Bitmap *cachedFrame(int slot) {
+        if (slot < 0 || slot > wallLib::deskSlot) return nullptr;
+        wstring path = resolveSlotPath(slot);
+        if (path.empty()) return nullptr;
+        if (desk.isOpen() && desk.path == path) {
+            if (auto *frame = desk.getPreviewBitmap()) return frame;
+        }
+        if (uiPreview.isOpen() && uiPreview.path == path) {
+            if (auto *frame = uiPreview.getPreviewBitmap()) return frame;
+        }
+        return posterSrc[slot] == path ? posters[slot].get() : nullptr;
+    }
+
     Bitmap *liveFrame(int slot) {
         if (slot < 0 || slot > wallLib::deskSlot) return nullptr;
         wstring vp = resolveSlotPath(slot);
@@ -1433,7 +2051,6 @@ struct VideoManager {
     bool convertVideoAsync(const wstring &srcPath, const wstring &ffmpegPath) {
         if (srcPath.empty() || ffmpegPath.empty()) return false;
         if (!cancelConversion(80)) {
-            convertingFlag.store(false);
             notify(tr(L"Завершается предыдущая конвертация. Повторите импорт.",L"Previous conversion is closing. Try importing again."));
             return false;
         }
@@ -1464,8 +2081,12 @@ struct VideoManager {
                 wstring tmpOut = j->out + L".part.mp4";
                 DeleteFileW(tmpOut.c_str());
 
+                SYSTEM_INFO sysInfo{};
+                GetSystemInfo(&sysInfo);
+                int maxThreads = clamp(int(sysInfo.dwNumberOfProcessors / 2), 1, 4);
                 wstring cmd = L"\"" + j->ffmpeg +
-                              L"\" -y -hide_banner -loglevel error -i \"" + j->src +
+                              L"\" -y -hide_banner -loglevel error -threads " + num(maxThreads) +
+                              L" -i \"" + j->src +
                               L"\" -an -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p"
                               L" -vf \"scale='if(gt(iw,1920),1920,iw)':'if(gt(ih,1080),1080,ih)':"
                               L"force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2\""
@@ -1477,7 +2098,7 @@ struct VideoManager {
                 bool ok = false;
                 wstring err;
                 if (CreateProcessW(j->ffmpeg.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                                   CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
                     {
                         std::lock_guard<std::mutex> g(j->mgr->convertLock);
                         j->mgr->convertProc = pi.hProcess;
@@ -1519,6 +2140,8 @@ struct VideoManager {
                         ok = false;
                         err = tr(L"Конвертированное видео не открывается Media Foundation", L"Media Foundation could not open converted video");
                         DeleteFileW(j->out.c_str());
+                    } else {
+                        pruneVideoCache(j->out);
                     }
                 }
 
@@ -1533,11 +2156,13 @@ struct VideoManager {
                         j->mgr->pendingConvert.outPath = j->out;
                         j->mgr->pendingConvert.error = err;
                         j->mgr->pendingConvert.poster = std::move(poster);
+                    }
+                    if (j->gen == j->mgr->convertGen.load()) {
                         j->mgr->convertStatusText.clear();
+                        j->mgr->convertingFlag.store(false);
                     }
                 }
                 if (!cancelled) {
-                    j->mgr->convertingFlag.store(false);
                     if (mainWnd && IsWindow(mainWnd)) {
                         PostMessageW(mainWnd, wmVideoReady, ok ? 1 : 0, LPARAM(j->gen));
                     }
@@ -1589,8 +2214,9 @@ struct VideoManager {
         wstring cached = videoCachePathFor(filePath);
         if (!cached.empty() && PathFileExistsW(cached.c_str())) {
             if (auto poster = extractVideoPoster(cached, 900)) {
+                touchVideoCacheFile(cached);
                 p.custom = filePath;
-                    posters[CUSTOM_BG] = std::move(poster);
+                posters[CUSTOM_BG] = std::move(poster);
                 posterSrc[CUSTOM_BG] = cached;
                 thumb[CUSTOM_BG].reset();
                 notify(tr(L"Видео загружено", L"Video loaded"));
@@ -1654,19 +2280,42 @@ struct VideoManager {
     void sync(bool deskActive, int deskSlot, bool deskPaused,
               bool previewActive, int previewSlot, bool previewPaused,
               bool deskAllowHw = true) {
+        diagnostics::Scope trace(diagnostics::Phase::VideoSync);
         wstring deskPath = deskActive ? resolveSlotPath(deskSlot) : L"";
         wstring prevPath = previewActive ? resolveSlotPath(previewSlot) : L"";
 
-        desk.setMaxFps(p.fps);
-        uiPreview.setMaxFps(std::min(p.fps, 30));
+        desk.setMaxFps(displays::fps());
+        uiPreview.setMaxFps(std::min(displays::fps(), 30));
 
         if (!deskPath.empty()) {
             bool sameAsPreview = !prevPath.empty() && prevPath == deskPath;
             desk.setWantPreview(sameAsPreview);
             bool effectiveDeskPause = sameAsPreview ? (deskPaused && previewPaused) : deskPaused;
-            if (!(desk.failedFlag.load() && desk.path == deskPath && desk.allowHardware == deskAllowHw)) {
-                if (!desk.isOpen() || desk.path != deskPath || desk.allowHardware != deskAllowHw) {
-                    desk.open(deskPath, deskAllowHw, effectiveDeskPause);
+            if (deskFailPath != deskPath) {
+                deskFailPath = deskPath;
+                deskFailRetries = 0;
+                deskFailRetryAt = 0;
+            }
+            bool allowRetry = false;
+            if (desk.failedFlag.load() && desk.path == deskPath) {
+                Ticks curT = now();
+                if (deskFailRetries < 3) {
+                    if (!deskFailRetryAt) deskFailRetryAt = curT + 1200;
+                    else if (curT >= deskFailRetryAt) {
+                        ++deskFailRetries;
+                        deskFailRetryAt = 0;
+                        allowRetry = true;
+                    }
+                }
+            }
+            // Do not guess the crop or color space of external video, including Art overrides.
+            const bool bundled = isBundled(deskSlot, deskPath);
+            const bool wantNative = bundled && deskAllowHw && !desk.previewOnly;
+            if (allowRetry || !(desk.failedFlag.load() && desk.path == deskPath &&
+                                desk.allowHardware == deskAllowHw && desk.nativeScene == wantNative)) {
+                if (allowRetry || !desk.isOpen() || desk.path != deskPath ||
+                    desk.allowHardware != deskAllowHw || desk.nativeScene != wantNative) {
+                    desk.open(deskPath, deskAllowHw, effectiveDeskPause, bundled);
                 } else {
                     desk.setPaused(effectiveDeskPause);
                 }
@@ -1707,6 +2356,7 @@ inline VideoManager videoMgr;
 
 inline void attachVideoBridge() {
     videoBridge.hasVideo = [](int slot) -> bool { return videoMgr.hasVideo(slot); };
+    videoBridge.cachedFrame = [](int slot) { return videoMgr.cachedFrame(slot); };
     videoBridge.liveFrame = [](int slot) -> Bitmap * { return videoMgr.liveFrame(slot); };
     videoBridge.posterFrame = [](int slot) -> Bitmap * { return videoMgr.posterFrame(slot); };
     videoBridge.isPlaying = []() -> bool {

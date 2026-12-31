@@ -27,7 +27,7 @@ inline void measure() {
     }
 }
 enum class State { absent, ours, other, error };
-inline State runEntry(int change=-1) {
+inline State runEntry(int change=-1, bool force=false, wstring *otherOut=nullptr) {
     HKEY key{};
     LONG err=RegOpenKeyExW(HKEY_CURRENT_USER,autoKey,0,KEY_QUERY_VALUE|(change>=0?KEY_SET_VALUE:0),&key);
     if(err==ERROR_FILE_NOT_FOUND && change!=1) return State::absent;
@@ -39,10 +39,11 @@ inline State runEntry(int change=-1) {
     err=RegQueryValueExW(key,L"TetoDesk",nullptr,&type,reinterpret_cast<BYTE*>(text),&len);
     State state=err==ERROR_FILE_NOT_FOUND ? State::absent : err!=ERROR_SUCCESS ? State::error :
                 type==REG_SZ&&!_wcsicmp(text,cmd.c_str()) ? State::ours : State::other;
-    if(change==1 && state==State::absent)
+    if(state==State::other && otherOut && type==REG_SZ && text[0]) *otherOut=text;
+    if(change==1 && (state==State::absent || (force && state==State::other)))
         state=RegSetValueExW(key,L"TetoDesk",0,REG_SZ,reinterpret_cast<const BYTE*>(cmd.c_str()),
                  DWORD((cmd.size()+1)*sizeof(wchar_t)))==ERROR_SUCCESS ? State::ours : State::error;
-    if(change==0 && state==State::ours)
+    if(change==0 && (state==State::ours || (force && state==State::other)))
         state=RegDeleteValueW(key,L"TetoDesk")==ERROR_SUCCESS ? State::absent : State::error;
     RegCloseKey(key);
     return state;
@@ -67,7 +68,7 @@ inline wstring sid() {
     CloseHandle(token);
     return s;
 }
-inline State task(int change=-1) {
+inline State task(int change=-1, bool force=false, wstring *otherOut=nullptr) {
     wstring id=sid();
     if(id.empty()) return State::error;
     Str root(L"\\"),name((L"TetoDesk.Login."+id).c_str()),user(id.c_str()),file(exe.c_str()),args(L"--login"),zero(L"PT0S");
@@ -80,18 +81,28 @@ inline State task(int change=-1) {
     Ref<IActionCollection> actions; Ref<IAction> a; Ref<IExecAction> exec;
     if(SUCCEEDED(hr)) {
         LONG count=0; Str path,params;
-        if(FAILED(current->get_Definition(def.put())) || FAILED(def->get_Actions(actions.put())) ||
-           FAILED(actions->get_Count(&count)) || count!=1 || FAILED(actions->get_Item(1,a.put())) ||
-           FAILED(a->QueryInterface(__uuidof(IExecAction),exec.out())) ||
-           FAILED(exec->get_Path(&path.data)) || FAILED(exec->get_Arguments(&params.data)) ||
-           !path.data || !params.data || _wcsicmp(path,exe.c_str()) || wcscmp(params,L"--login")) return State::other;
-        if(change==0) return SUCCEEDED(dir->DeleteTask(name,0)) ? State::absent : State::error;
-        VARIANT_BOOL enabled=VARIANT_FALSE;
-        if(FAILED(current->get_Enabled(&enabled)) || !enabled) return State::error;
-        return State::ours;
+        bool isOurs = SUCCEEDED(current->get_Definition(def.put())) && SUCCEEDED(def->get_Actions(actions.put())) &&
+           SUCCEEDED(actions->get_Count(&count)) && count==1 && SUCCEEDED(actions->get_Item(1,a.put())) &&
+           SUCCEEDED(a->QueryInterface(__uuidof(IExecAction),exec.out())) &&
+           SUCCEEDED(exec->get_Path(&path.data)) && SUCCEEDED(exec->get_Arguments(&params.data)) &&
+           path.data && params.data && !_wcsicmp(path,exe.c_str()) && !wcscmp(params,L"--login");
+        if(!isOurs) {
+            if(otherOut && path.data && path.data[0]) *otherOut=path.data;
+            if(!force) return State::other;
+            if(change==0) return SUCCEEDED(dir->DeleteTask(name,0)) ? State::absent : State::error;
+            if(change!=1) return State::other;
+            def.clear(); actions.clear(); a.clear(); exec.clear(); current.clear();
+        } else {
+            if(change==0) return SUCCEEDED(dir->DeleteTask(name,0)) ? State::absent : State::error;
+            VARIANT_BOOL enabled=VARIANT_FALSE;
+            if(FAILED(current->get_Enabled(&enabled)) || !enabled) return State::error;
+            return State::ours;
+        }
+    } else if(hr!=HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && hr!=HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) {
+        return State::error;
+    } else if(change!=1) {
+        return State::absent;
     }
-    if(hr!=HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && hr!=HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) return State::error;
-    if(change!=1) return State::absent;
     Ref<IPrincipal> principal; Ref<ITaskSettings> opts; Ref<ITriggerCollection> triggers; Ref<ITrigger> trig; Ref<ILogonTrigger> login;
     if(FAILED(svc->NewTask(0,def.put())) || FAILED(def->get_Principal(principal.put())) ||
        FAILED(principal->put_UserId(user)) || FAILED(principal->put_RunLevel(TASK_RUNLEVEL_LUA)) ||
@@ -103,8 +114,16 @@ inline State task(int change=-1) {
        FAILED(def->get_Actions(actions.put())) || FAILED(actions->Create(TASK_ACTION_EXEC,a.put())) ||
        FAILED(a->QueryInterface(__uuidof(IExecAction),exec.out())) || FAILED(exec->put_Path(file)) ||
        FAILED(exec->put_Arguments(args))) return State::error;
-    return SUCCEEDED(dir->RegisterTaskDefinition(name,def.v,TASK_CREATE,who,empty,TASK_LOGON_INTERACTIVE_TOKEN,
+    LONG flags = force ? TASK_CREATE_OR_UPDATE : TASK_CREATE;
+    return SUCCEEDED(dir->RegisterTaskDefinition(name,def.v,flags,who,empty,TASK_LOGON_INTERACTIVE_TOKEN,
                      empty,current.put())) ? State::ours : State::error;
+}
+inline wstring otherCopyTarget() {
+    wstring out;
+    if(task(-1,false,&out)==State::other && !out.empty()) return out;
+    out.clear();
+    if(runEntry(-1,false,&out)==State::other && !out.empty()) return out;
+    return {};
 }
 inline bool refresh() {
     if(testing) return false;
@@ -114,16 +133,19 @@ inline bool refresh() {
          (t==State::error||r==State::error)?Mode::unavailable:Mode::none;
     return mode==Mode::normal || mode==Mode::early || mode==Mode::both;
 }
-inline bool change(Mode want) {
+inline bool change(Mode want, bool forceTakeover=false) {
     if(testing) return false;
     auto r=runEntry(),t=task();
+    auto canEdit=[&](State st){ return st==State::ours || st==State::absent || (forceTakeover && st==State::other); };
     if(want==Mode::none) {
-        if(t==State::ours) task(0);
-        if(r==State::ours) runEntry(0);
-    } else if(want==Mode::early && (r==State::ours||r==State::absent) && task(1)==State::ours) {
-        if(r==State::ours && runEntry(0)!=State::absent && t==State::absent) task(0);
-    } else if(want==Mode::normal && (t==State::ours||t==State::absent) && runEntry(1)==State::ours) {
-        if(t==State::ours && task(0)!=State::absent && r==State::absent) runEntry(0);
+        if(t==State::ours || (forceTakeover && t==State::other)) task(0,forceTakeover);
+        if(r==State::ours || (forceTakeover && r==State::other)) runEntry(0,forceTakeover);
+    } else if(want==Mode::early && canEdit(r) && task(1,forceTakeover)==State::ours) {
+        if((r==State::ours || (forceTakeover && r==State::other)) &&
+           runEntry(0,forceTakeover)!=State::absent && t==State::absent) task(0,forceTakeover);
+    } else if(want==Mode::normal && canEdit(t) && runEntry(1,forceTakeover)==State::ours) {
+        if((t==State::ours || (forceTakeover && t==State::other)) &&
+           task(0,forceTakeover)!=State::absent && r==State::absent) runEntry(0,forceTakeover);
     }
     autoStart=refresh();
     return mode==want;

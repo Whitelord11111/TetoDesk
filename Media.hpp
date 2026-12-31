@@ -29,6 +29,8 @@ template <class T> struct Ref {
     T *operator->() const { return v; }
     explicit operator bool() const { return v != nullptr; }
 };
+std::atomic<bool> stopMedia{false}, needMedia{false}, mediaOk{false};
+std::atomic<bool> lockStop{false}, songShowingFallback{false};
 namespace rt {
 using Obj = Ref<IInspectable>;
 GUID guid(const wchar_t *id) {
@@ -75,8 +77,20 @@ bool wait(const Obj &op, int ms = 2200) {
     Obj info;
     if (!op || FAILED(op->QueryInterface(guid(L"{00000036-0000-0000-C000-000000000046}"), info.out())))
         return false;
+    auto cancelled = []() {
+        return stopMedia.load(std::memory_order_acquire) ||
+               lockStop.load(std::memory_order_acquire) || closing;
+    };
+    if (cancelled()) {
+        call(info, 9);
+        return false;
+    }
     Ticks end = now() + ms;
     while (now() < end) {
+        if (cancelled()) {
+            call(info, 9);
+            return false;
+        }
         int st = val<int>(info, 7, -1);
         if (st != 0) return st == 1;
         Sleep(10);
@@ -326,14 +340,22 @@ HANDLE mediaThread = nullptr, mediaKick = nullptr;
 struct MediaCommand {
     int code = -1;
     SeekRequest seek;
+    wstring source;
 };
 std::mutex commandLock;
-MediaCommand command;
-std::atomic<bool> stopMedia{false}, needMedia{false}, mediaOk{false};
+std::deque<MediaCommand> commandQueue;
 void ctrl(int code, SeekRequest seek = {}) {
     std::lock_guard<std::mutex> guard(commandLock);
-    command = {code, std::move(seek)};
-    SetEvent(mediaKick);
+    if (code == 24 && !commandQueue.empty() && commandQueue.back().code == 24) {
+        commandQueue.back().seek = std::move(seek);
+    } else {
+        if (commandQueue.size() >= 8) commandQueue.pop_front();
+        wstring source;
+        if ((code == 16 || code == 17 || code == 20) && song.connected && !song.fallback)
+            source = song.sourceAumid;
+        commandQueue.push_back({code, std::move(seek), std::move(source)});
+    }
+    if (mediaKick) SetEvent(mediaKick);
 }
 bool seekTrack(const TrackSnapshot &track, double seconds) {
     if (!sameTrack(track, song) || !song.canSeek || song.duration <= 0 ||
@@ -477,6 +499,18 @@ struct WindowProbe {
     int bestScore = -1;
 };
 
+inline bool isIgnoredAudioExe(const wstring &stem) {
+    static const wchar_t *kIgnored[] = {
+        L"signalrgb", L"openrgb", L"icue", L"lghub", L"lghub_agent", L"armourycrate",
+        L"wallpaper32", L"wallpaper64", L"nvidiabroadcast", L"audiodg",
+        L"shellexperiencehost", L"searchhost", L"searchapp", L"startmenuexperiencehost",
+        L"rtkhdvcpl", L"nahimicservice", L"steelseriesgg", L"steelseriesprism"
+    };
+    for (auto s : kIgnored)
+        if (!_wcsicmp(stem.c_str(), s)) return true;
+    return false;
+}
+
 inline BOOL CALLBACK enumPidWindows(HWND h, LPARAM lp) {
     auto &probe = *reinterpret_cast<WindowProbe *>(lp);
     DWORD wpid = 0;
@@ -491,10 +525,11 @@ inline BOOL CALLBACK enumPidWindows(HWND h, LPARAM lp) {
     wchar_t buf[512]{};
     int len = GetWindowTextW(h, buf, 512);
     wstring title = len > 0 ? trimCopy(wstring(buf, len)) : wstring();
-    if (title.empty()) return TRUE;
+    if (title.empty() || title[0] == L'_') return TRUE;
+    bool vis = IsWindowVisible(h) != FALSE;
+    if (!vis && (!_wcsnicmp(cls, L"Qt", 2) || title.find(L"titlebar") != wstring::npos)) return TRUE;
 
     int score = 10;
-    bool vis = IsWindowVisible(h) != FALSE;
     if (vis) score += 100;
     if (GetWindow(h, GW_OWNER) == nullptr) score += 25;
     if (wcsstr(cls, L"AIMP") || wcsstr(cls, L"foobar") || wcsstr(cls, L"Winamp")) score += 260;
@@ -625,7 +660,7 @@ struct AudioFallbackScanner {
                 }
                 CloseHandle(hp);
             }
-            if (exeStem.empty()) continue;
+            if (exeStem.empty() || isIgnoredAudioExe(exeStem)) continue;
 
             LPWSTR disp = nullptr;
             wstring dispName;
@@ -738,9 +773,14 @@ DWORD WINAPI mediaLoop(void *) {
         Ticks lastTry = 0;
         while (!stopMedia) {
             MediaCommand pending;
+            bool hasMoreCmds = false;
             {
                 std::lock_guard<std::mutex> guard(commandLock);
-                pending = std::exchange(command, MediaCommand{});
+                if (!commandQueue.empty()) {
+                    pending = std::move(commandQueue.front());
+                    commandQueue.pop_front();
+                    hasMoreCmds = !commandQueue.empty();
+                }
             }
             int cmd = pending.code;
             if (!needMedia && cmd < 0) {
@@ -759,8 +799,25 @@ DWORD WINAPI mediaLoop(void *) {
             }
             Obj session;
             if (mgr && FAILED(call(mgr, 6, session.put()))) mgr.clear();
+            if (cmd >= 0 && !pending.source.empty() && (!session || str(session, 6) != pending.source)) {
+                if (auto sessions = mgr ? get(mgr, 7) : Obj{}) { // SessionManager::GetSessions
+                    UINT count = min<UINT>(val<UINT>(sessions, 7), 128);
+                    for (UINT i = 0; i < count; ++i) {
+                        auto candidate = get(sessions, 6, i); // IVectorView::GetAt
+                        if (candidate && str(candidate, 6) == pending.source) {
+                            session = std::move(candidate);
+                            break;
+                        }
+                    }
+                }
+                if (!session || str(session, 6) != pending.source) {
+                    cmd = -1;
+                    if (!stopMedia && !closing && mainWnd) PostMessageW(mainWnd, wmMedia, 1, 0);
+                }
+            }
             auto m = std::make_unique<Playing>();
             bool smtcActive = false;
+            bool executedSmtcCmd = false;
             Obj prop;
             if (session) {
                 prop = result(get(session, 7));
@@ -784,7 +841,9 @@ DWORD WINAPI mediaLoop(void *) {
                 if (m->playing && delta > 0 && delta < m->duration + 1 && rate > 0 && rate < 16)
                     m->position += delta * rate;
                 smtcActive = m->playing && m->hasTrackMeta;
-                if (cmd >= 0 && (smtcActive || !lastFallbackHwnd)) {
+                bool showingFb = songShowingFallback.load(std::memory_order_acquire);
+                bool preferSmtc = !pending.source.empty() || smtcActive || (m->hasTrackMeta && !showingFb) || !lastFallbackHwnd;
+                if (cmd >= 0 && preferSmtc) {
                     Obj op;
                     if (cmd == 23)
                         op = get(session, 23, BYTE(!m->shuffle));
@@ -798,21 +857,25 @@ DWORD WINAPI mediaLoop(void *) {
                             op = get(session, 24, target); // TryChangePlaybackPositionAsync, 100 ns ticks
                     } else if (cmd == 16 || cmd == 17 || cmd == 20)
                         op = get(session, cmd);
-                    if (!wait(op, 1200) || !val<BYTE>(op, 8)) PostMessageW(mainWnd, wmMedia, 1, 0);
+                    if (!wait(op, 1200) || !val<BYTE>(op, 8)) {
+                        if (!stopMedia && !closing && mainWnd) PostMessageW(mainWnd, wmMedia, 1, 0);
+                    }
                     cmd = -1;
+                    executedSmtcCmd = true;
                 }
             }
 
             // Universal WASAPI audio session fallback: catches AIMP, foobar2000, VLC, mpv,
             // custom players, and any active app outputting sound when SMTC isn't actively playing.
             bool usedFallback = false;
-            if (!smtcActive && !testing) {
+            if (!smtcActive && !executedSmtcCmd && !testing) {
                 Playing fb;
                 if (fallbackScan.probe(fb)) {
                     usedFallback = true;
                     lastFallbackHwnd = fb.fallbackHwnd;
                     if (cmd >= 0) {
-                        if (!wasapi_media::sendFallbackControl(cmd, fb.fallbackHwnd))
+                        if (!wasapi_media::sendFallbackControl(cmd, fb.fallbackHwnd) &&
+                            !stopMedia && !closing && mainWnd)
                             PostMessageW(mainWnd, wmMedia, 1, 0);
                         cmd = -1;
                     }
@@ -833,15 +896,18 @@ DWORD WINAPI mediaLoop(void *) {
                 }
             } else {
                 if (cmd >= 0) {
-                    if (!wasapi_media::sendFallbackControl(cmd, nullptr))
+                    if (!wasapi_media::sendFallbackControl(cmd, nullptr) &&
+                        !stopMedia && !closing && mainWnd)
                         PostMessageW(mainWnd, wmMedia, 1, 0);
                 }
                 prev.clear();
                 m->changed = true;
             }
             bool anyActive = m->connected;
-            if (!stopMedia && PostMessageW(mainWnd, wmMedia, 0, (LPARAM)m.get())) m.release();
-            WaitForSingleObject(mediaKick, pending.code >= 0 ? 160 : anyActive ? 1000 : 1800);
+            if (!stopMedia && !closing && mainWnd && PostMessageW(mainWnd, wmMedia, 0, (LPARAM)m.get()))
+                m.release();
+            if (!stopMedia && !hasMoreCmds)
+                WaitForSingleObject(mediaKick, pending.code >= 0 ? 160 : anyActive ? 1000 : 1800);
         }
     }
     if (SUCCEEDED(hr)) RoUninitialize();
@@ -871,38 +937,122 @@ void receiveMedia(Playing *raw) {
         }
     } else t->trackId = song.trackId;
     song = std::move(*t);
+    songShowingFallback.store(song.fallback, std::memory_order_release);
+}
+std::mutex lockWorkerMtx;
+HANDLE lockThread = nullptr;
+std::atomic<bool> lockBusy{false};
+void stopLockAsync() {
+    lockStop.store(true, std::memory_order_release);
+    HANDLE th = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(lockWorkerMtx);
+        th = std::exchange(lockThread, nullptr);
+    }
+    if (th) {
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+    }
+    lockBusy.store(false, std::memory_order_release);
 }
 void lockAsync(wstring file) {
+    if (lockStop.load(std::memory_order_acquire) || closing || lockBusy.exchange(true)) return;
+    HANDLE prev = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(lockWorkerMtx);
+        if (lockStop.load(std::memory_order_acquire) || closing) {
+            lockBusy.store(false, std::memory_order_release);
+            return;
+        }
+        prev = std::exchange(lockThread, nullptr);
+    }
+    if (prev) {
+        WaitForSingleObject(prev, INFINITE);
+        CloseHandle(prev);
+    }
+    auto payload = std::make_unique<wstring>(std::move(file));
+    std::lock_guard<std::mutex> guard(lockWorkerMtx);
+    if (lockStop.load(std::memory_order_acquire) || closing) {
+        lockBusy.store(false, std::memory_order_release);
+        return;
+    }
     HANDLE h = CreateThread(
         nullptr, 0,
         [](void *data) -> DWORD {
-            unique_ptr<wstring> path((wstring *)data);
+            unique_ptr<wstring> path(static_cast<wstring *>(data));
             auto hr = RoInitialize(RO_INIT_MULTITHREADED);
-            bool ok = rt::lockImage(*path);
+            bool ok = !lockStop.load(std::memory_order_acquire) && !closing && rt::lockImage(*path);
             if (SUCCEEDED(hr)) RoUninitialize();
-            PostMessageW(mainWnd, wmLock, ok, 0);
+            lockBusy.store(false, std::memory_order_release);
+            if (!lockStop.load(std::memory_order_acquire) && !closing && mainWnd)
+                PostMessageW(mainWnd, wmLock, ok, 0);
             return 0;
         },
-        new wstring(file), 0, nullptr);
-    if (h) CloseHandle(h);
+        payload.get(), 0, nullptr);
+    if (h) {
+        payload.release();
+        lockThread = h;
+    } else {
+        lockBusy.store(false, std::memory_order_release);
+    }
 }
+// Short notifications only. COM calls and stream lifetime belong to the audio worker.
+struct AudioEndpointNotice final : IMMNotificationClient {
+    std::atomic<ULONG> references{1};
+    std::atomic<bool> changed{false};
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!IsEqualIID(id, IID_IUnknown) && !IsEqualIID(id, __uuidof(IMMNotificationClient)))
+            return E_NOINTERFACE;
+        *out = static_cast<IMMNotificationClient *>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG remaining = --references;
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == eRender && role == eMultimedia) changed = true;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+};
+
+struct AudioFrame {
+    wstring label = tr(L"Выход Windows", L"Windows output");
+    int level = 0, note = -1;
+    bool muted = false, captureReady = false, volumeReady = false;
+    Ticks lastSound = 0;
+    float wave[128]{}, energy = 0, band[48]{};
+};
+
 // Capture output only. No microphone or persistent samples.
-struct Sound {
+struct AudioCapture : AudioFrame {
     Ref<IMMDeviceEnumerator> enumerator;
     Ref<IMMDevice> dev;
     Ref<IAudioClient> client;
     Ref<IAudioCaptureClient> cap;
     Ref<IAudioEndpointVolume> volume;
-    wstring label = tr(L"Выход Windows", L"Windows output"), deviceId;
-    int level = 0;
-    bool muted = false, fp = false;
+    Ref<AudioEndpointNotice> notice;
+    wstring deviceId;
+    bool fp = false;
     U bytes = 0, channels = 0, rate = 48000, stride = 0;
-    Ticks check = 0, retry = 0, nextLevel = 0, lastSound = 0;
-    float buf[1024]{}, wave[128]{}, energy = 0, band[48]{};
-    int head = 0, note = -1;
+    Ticks check = 0, retry = 0;
+    int failStreak = 0;
+    float buf[1024]{};
+    int head = 0;
     void close() {
         if (client) client->Stop();
         cap.clear();
+        captureReady = false;
         client.clear();
         head = 0;
         memset(buf, 0, sizeof(buf));
@@ -910,20 +1060,31 @@ struct Sound {
     void free() {
         close();
         dev.clear();
-        enumerator.clear();
         volume.clear();
+        volumeReady = false;
         deviceId.clear();
+        label = tr(L"Выход Windows", L"Windows output");
         check = retry = 0;
     }
     void endpoint() {
+        if (notice && notice->changed.exchange(false)) {
+            free();
+            failStreak = 0;
+        }
         if (now() < check) return;
         check = now() + 4500;
-        if (!enumerator)
+        if (!enumerator) {
             CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
                              enumerator.out());
+            if (enumerator) {
+                notice.v = new AudioEndpointNotice;
+                if (FAILED(enumerator->RegisterEndpointNotificationCallback(notice.v))) notice.clear();
+            }
+        }
         Ref<IMMDevice> d;
         if (!enumerator || FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, d.put()))) {
             if (dev) free();
+            else label = tr(L"Выход Windows", L"Windows output");
             check = now() + 5000;
             return;
         }
@@ -932,10 +1093,13 @@ struct Sound {
         wstring str = id ? id : L"";
         CoTaskMemFree(id);
         if (dev && str == deviceId) return;
+        volumeReady = false;
         close();
         dev = std::move(d);
         deviceId = str;
+        label = tr(L"Выход Windows", L"Windows output");
         retry = 0;
+        failStreak = 0;
         dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, volume.out());
         Ref<IPropertyStore> store;
         PROPERTYKEY friendly = {
@@ -949,41 +1113,84 @@ struct Sound {
     void levels(int set = -1) {
         endpoint();
         if (!volume) return;
-        if (set >= 0) volume->SetMasterVolumeLevelScalar(clamp(set / 100.f, 0.f, 1.f), nullptr);
+        HRESULT hrSet = S_OK;
+        if (set >= 0) hrSet = volume->SetMasterVolumeLevelScalar(clamp(set / 100.f, 0.f, 1.f), nullptr);
         if (set == -2) {
-            BOOL current=FALSE;
-            if(SUCCEEDED(volume->GetMute(&current)))volume->SetMute(!current,nullptr);
+            BOOL current = FALSE;
+            hrSet = volume->GetMute(&current);
+            if (SUCCEEDED(hrSet)) hrSet = volume->SetMute(!current, nullptr);
         }
-        float q = 0;
+        float q = 0.f;
         BOOL m = FALSE;
-        volume->GetMasterVolumeLevelScalar(&q);
-        volume->GetMute(&m);
-        level = int(q * 100 + .5);
-        muted = m;
+        HRESULT hrVol = volume->GetMasterVolumeLevelScalar(&q);
+        HRESULT hrMute = volume->GetMute(&m);
+        if (hrSet == AUDCLNT_E_DEVICE_INVALIDATED || hrVol == AUDCLNT_E_DEVICE_INVALIDATED ||
+            hrMute == AUDCLNT_E_DEVICE_INVALIDATED) {
+            ++failStreak;
+            free();
+            if (failStreak > 1) check = now() + min<Ticks>(5000, Ticks(failStreak - 1) * 1000);
+            return;
+        }
+        if (SUCCEEDED(hrVol)) level = clamp(int(q * 100.f + .5f), 0, 100);
+        if (SUCCEEDED(hrMute)) muted = m != FALSE;
+        volumeReady = SUCCEEDED(hrVol) && SUCCEEDED(hrMute);
+        if (volumeReady) failStreak = 0;
     }
     bool open() {
         if (!dev || now() < retry) return false;
-        retry = now() + 5000;
-        if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, client.out()))) return false;
+        auto scheduleFail = [&](HRESULT hr) {
+            ++failStreak;
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                check = 0;
+                retry = failStreak <= 1 ? 0 : now() + min<Ticks>(5000, Ticks(failStreak - 1) * 1000);
+            } else {
+                retry = now() + min<Ticks>(5000, Ticks(failStreak) * 1000);
+            }
+        };
+        HRESULT hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, client.out());
+        if (FAILED(hr)) {
+            scheduleFail(hr);
+            return false;
+        }
         WAVEFORMATEX *f = nullptr;
-        if (FAILED(client->GetMixFormat(&f))) {
+        hr = client->GetMixFormat(&f);
+        if (FAILED(hr) || !f) {
             close();
+            scheduleFail(hr);
             return false;
         }
         fp = f->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
-             (f->wFormatTag == WAVE_FORMAT_EXTENSIBLE && ((WAVEFORMATEXTENSIBLE *)f)->SubFormat.Data1 == 3);
+             (f->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+              f->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX) &&
+              IsEqualGUID(reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(f)->SubFormat,
+                          KSDATAFORMAT_SUBTYPE_IEEE_FLOAT));
         channels = f->nChannels;
         bytes = f->wBitsPerSample / 8;
         stride = f->nBlockAlign;
         rate = f->nSamplesPerSec;
-        HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2700000, 0, f,
-                                        nullptr);
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2700000, 0, f,
+                                nullptr);
         CoTaskMemFree(f);
-        if (FAILED(hr) || !channels || stride < bytes * channels || bytes < 2 || bytes > 4 || !rate ||
-            FAILED(client->GetService(__uuidof(IAudioCaptureClient), cap.out())) || FAILED(client->Start())) {
+        if (FAILED(hr) || !channels || stride < bytes * channels || bytes < 2 || bytes > 4 || !rate) {
             close();
+            scheduleFail(hr);
             return false;
         }
+        hr = client->GetService(__uuidof(IAudioCaptureClient), cap.out());
+        if (FAILED(hr)) {
+            close();
+            scheduleFail(hr);
+            return false;
+        }
+        hr = client->Start();
+        if (FAILED(hr)) {
+            close();
+            scheduleFail(hr);
+            return false;
+        }
+        failStreak = 0;
+        retry = 0;
+        captureReady = true;
         return true;
     }
     float sample(const BYTE *b) const {
@@ -1056,7 +1263,13 @@ struct Sound {
             return;
         }
         endpoint();
-        if (!cap && !open()) return;
+        if (!cap && !open()) {
+            energy = 0.f;
+            note = -1;
+            memset(band, 0, sizeof(band));
+            memset(wave, 0, sizeof(wave));
+            return;
+        }
         bool any = false;
         for (int packet = 0; packet < 48; ++packet) {
             BYTE *data = nullptr;
@@ -1065,6 +1278,11 @@ struct Sound {
             auto hr = cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
             if (FAILED(hr)) {
                 close();
+                if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                    ++failStreak;
+                    check = 0;
+                    retry = failStreak <= 1 ? 0 : now() + min<Ticks>(5000, Ticks(failStreak - 1) * 1000);
+                }
                 break;
             }
             if (!frames) break;
@@ -1081,14 +1299,143 @@ struct Sound {
             cap->ReleaseBuffer(frames);
             any = true;
         }
-        if (any)
+        if (any) {
+            failStreak = 0;
             fft();
-        else {
+        } else {
             energy *= .65f;
             for (auto &b : band)
                 b *= .65f;
             for (auto &a : wave)
                 a *= .65f;
         }
+    }
+    void shutdown() {
+        free();
+        if (enumerator && notice) enumerator->UnregisterEndpointNotificationCallback(notice.v);
+        notice.clear();
+        enumerator.clear();
+    }
+};
+
+struct AudioService : AudioFrame {
+    struct VolumeChange {
+        int value;
+        bool relative;
+    };
+
+    HANDLE worker = nullptr, wake = nullptr;
+    std::mutex lock;
+    bool stop = false, enabled = false, volumePoll = false, updateReady = false;
+    vector<VolumeChange> pending;
+    AudioFrame latest;
+
+    bool start() {
+        if (worker) return true;
+        wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!wake) return false;
+        worker = CreateThread(nullptr, 0, threadMain, this, 0, nullptr);
+        if (!worker) {
+            CloseHandle(wake);
+            wake = nullptr;
+        }
+        return worker != nullptr;
+    }
+
+    static DWORD WINAPI threadMain(void *param) {
+        auto &self = *static_cast<AudioService *>(param);
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(hr)) return 0;
+        {
+            AudioCapture audio;
+            vector<VolumeChange> commands;
+            while (WaitForSingleObject(self.wake, INFINITE) == WAIT_OBJECT_0) {
+                bool active, poll;
+                {
+                    std::lock_guard<std::mutex> guard(self.lock);
+                    if (self.stop) break;
+                    active = self.enabled;
+                    poll = std::exchange(self.volumePoll, false);
+                    commands.swap(self.pending);
+                }
+                for (auto cmd : commands) {
+                    if (cmd.relative) {
+                        audio.levels();
+                        if (!audio.volumeReady) continue;
+                        if (audio.muted && cmd.value > 0) audio.levels(-2);
+                        audio.levels(clamp(audio.level + cmd.value, 0, 100));
+                    } else audio.levels(cmd.value);
+                }
+                if (poll && commands.empty()) audio.levels();
+                commands.clear();
+                audio.step(active);
+                {
+                    std::lock_guard<std::mutex> guard(self.lock);
+                    self.latest = static_cast<const AudioFrame &>(audio);
+                    self.updateReady = true;
+                }
+            }
+            audio.shutdown();
+        }
+        CoUninitialize();
+        return 0;
+    }
+
+    void publish() {
+        std::unique_lock<std::mutex> guard(lock, std::try_to_lock);
+        if (!guard || !updateReady) return;
+        static_cast<AudioFrame &>(*this) = latest;
+        updateReady = false;
+        if (!enabled) clearVisual();
+    }
+
+    void clearVisual() {
+        captureReady = false;
+        note = -1;
+        energy = 0.f;
+        memset(wave, 0, sizeof(wave));
+        memset(band, 0, sizeof(band));
+    }
+
+    void step(bool active) {
+        if (!active && !enabled) return;
+        if (active && !start()) return;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            enabled = active;
+        }
+        if (!active) clearVisual();
+        SetEvent(wake);
+    }
+
+    void requestVolume(int value, bool relative = false) {
+        if (!start()) return;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            if (value == -1 && !relative) volumePoll = true;
+            else if (!pending.empty() && !relative && value >= 0 &&
+                     !pending.back().relative && pending.back().value >= 0) pending.back().value = value;
+            else pending.push_back({value, relative});
+        }
+        SetEvent(wake);
+    }
+
+    void levels(int value = -1) { requestVolume(value); }
+
+    void free() {
+        if (!worker) return;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            stop = true;
+            enabled = false;
+        }
+        SetEvent(wake);
+        WaitForSingleObject(worker, INFINITE);
+        CloseHandle(worker);
+        CloseHandle(wake);
+        worker = wake = nullptr;
+        stop = volumePoll = updateReady = false;
+        pending.clear();
+        clearVisual();
     }
 } sound;

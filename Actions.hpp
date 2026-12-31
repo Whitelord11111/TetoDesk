@@ -1,14 +1,14 @@
 #pragma once
 #include "Stage.hpp"
 #include "QuickPanel.hpp"
+#include <imm.h>
 void startDesktopServices();
 
 bool confirm(const wstring &s) {
     if (testing) return false;
-    modal = true;
+    ScopedModal modalScope(modal);
     bool yes = MessageBoxW(IsWindowVisible(mainWnd) ? mainWnd : nullptr, s.c_str(), L"Teto Desk",
                            MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES;
-    modal = false;
     return yes;
 }
 
@@ -264,7 +264,7 @@ LRESULT CALLBACK queryProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 
 bool ask(wstring title, wstring desc, wstring &text, int limit, bool secret = false) {
     if (testing) return false;
-    modal = true;
+    ScopedModal modalScope(modal);
     Query q{};
     q.label = title;
     q.note = desc;
@@ -279,10 +279,7 @@ bool ask(wstring title, wstring desc, wstring &text, int limit, bool secret = fa
     HWND prompt = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                                   L"TetoDesk.Query", L"Teto Desk", WS_POPUP,
                                   px, py, pw, ph, mainWnd, nullptr, inst, &q);
-    if (!prompt) {
-        modal = false;
-        return false;
-    }
+    if (!prompt) return false;
     applyDarkFrame(prompt, true, p.light);
     if (isWin11()) {
         COLORREF bc = p.light ? RGB(206, 210, 222) : RGB(52, 54, 66);
@@ -296,14 +293,28 @@ bool ask(wstring title, wstring desc, wstring &text, int limit, bool secret = fa
     q.fading = true;
     SetLayeredWindowAttributes(prompt, 0, 1, LWA_ALPHA);
     SetTimer(prompt, 1, 16, nullptr);
-    EnableWindow(mainWnd, FALSE);
+    bool ownerEnabled = IsWindowEnabled(mainWnd) != FALSE;
+    if (ownerEnabled) EnableWindow(mainWnd, FALSE);
     ShowWindow(prompt, SW_SHOW);
     SetForegroundWindow(prompt);
     SetFocus(q.edit);
-    MSG msg;
-    while (!q.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    MSG msg{};
+    while (!q.done) {
+        BOOL result = GetMessageW(&msg, nullptr, 0, 0);
+        if (result <= 0) {
+            q.ok = false;
+            if (result == 0) PostQuitMessage(int(msg.wParam));
+            break;
+        }
         if (msg.message == WM_KEYDOWN) {
-            if (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE) {
+            bool composing = false;
+            if (msg.hwnd == q.edit && (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE)) {
+                if (HIMC context = ImmGetContext(q.edit)) {
+                    composing = ImmGetCompositionStringW(context, GCS_COMPSTR, nullptr, 0) > 0;
+                    ImmReleaseContext(q.edit, context);
+                }
+            }
+            if (!composing && (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE)) {
                 q.ok = msg.wParam == VK_RETURN;
                 break;
             }
@@ -324,11 +335,10 @@ bool ask(wstring title, wstring desc, wstring &text, int limit, bool secret = fa
     }
     if (secret) SetWindowTextW(q.edit, L"");
     KillTimer(prompt, 1);
-    EnableWindow(mainWnd, TRUE);
+    if (ownerEnabled && IsWindow(mainWnd)) EnableWindow(mainWnd, TRUE);
     DestroyWindow(prompt);
     if (q.font) DeleteObject(q.font);
     if (q.editBg) DeleteObject(q.editBg);
-    modal = false;
     return q.ok;
 }
 
@@ -355,9 +365,8 @@ vector<wstring> chooseWallpapers(const wstring &initialDir = L"") {
         dialog->SetFolder(dir);
         dir->Release();
     }
-    modal=true;
+    ScopedModal modalScope(modal);
     hr=dialog->Show(mainWnd);
-    modal=false;
     IShellItemArray *results=nullptr;
     if(SUCCEEDED(hr) && SUCCEEDED(dialog->GetResults(&results))) {
         DWORD count=0;
@@ -391,9 +400,8 @@ wstring choose(bool save) {
               : tr(L"Программы и ярлыки\0*.exe;*.lnk;*.url\0Все файлы\0*.*\0\0", L"Apps and shortcuts\0*.exe;*.lnk;*.url\0All files\0*.*\0\0");
     of.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST |
                (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST | OFN_NODEREFERENCELINKS);
-    modal = true;
+    ScopedModal modalScope(modal);
     auto ok = save ? GetSaveFileNameW(&of) : GetOpenFileNameW(&of);
-    modal = false;
     return ok ? wstring(a) : L"";
 }
 
@@ -407,9 +415,8 @@ void savePlaylist() {
     dialog.lpstrFilter = tr(L"Плейлист M3U\0*.m3u\0\0", L"M3U playlist\0*.m3u\0\0");
     dialog.lpstrDefExt = L"m3u";
     dialog.Flags = OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    modal = true;
+    ScopedModal modalScope(modal);
     bool ok = GetSaveFileNameW(&dialog);
-    modal = false;
     if (ok && PathMatchSpecW(path, L"*.m3u")) music::exportPlaylist(path);
     else if (ok) notify(tr(L"Укажите расширение .m3u", L"Use the .m3u extension"));
 }
@@ -523,6 +530,9 @@ inline void check() {
     if(same && pending.waiting(actual,now())) return;
     KillTimer(mainWnd,timer);
     bool changed=same && actual && actual!=pending.old;
+    if (same && !changed)
+        desktopNotice(tr(L"Приложение не сменило раскладку. Нажмите Win + Пробел.",
+                         L"The app did not switch layouts. Press Win + Space."));
     pending={};
     if(changed && p.osd) {
         island2::state.lastLang=hklLangName(actual);
@@ -710,10 +720,98 @@ void drops(HDROP files, int from) {
     if(mainWnd)InvalidateRect(mainWnd, nullptr, FALSE);
 }
 
+void openMusicEditor(int modeIdx) {
+    int m = clamp(modeIdx, 0, MUSIC_SCENES - 1);
+    if (musicEditor.onDesktop) musicDrag::stop(false, false);
+    musicEditor.open = true;
+    musicEditor.mode = m;
+    musicEditor.draft = p.musicLayout[m];
+    musicEditor.draft.clampValues();
+    musicEditor.mockupDragging = false;
+    page = 4;
+    if (mainWnd) InvalidateRect(mainWnd, nullptr, FALSE);
+    setTimerRate(16);
+}
+
+void cancelMusicEditor() {
+    if (musicEditor.onDesktop) musicDrag::stop(false, false);
+    if (!musicEditor.open) return;
+    musicEditor.open = false;
+    musicEditor.mockupDragging = false;
+    musicEditor.releaseScratch();
+    refreshDesktopMusicOverlay();
+    if (mainWnd) InvalidateRect(mainWnd, nullptr, FALSE);
+}
+
+void flipPause();
+
+bool activateMusicOverlay(int mode) {
+    if (recovery::safe) return false;
+    bool needsLayout = !deskOn() || !wallRenderActive();
+    p.wall = p.desk = p.overlays = 1;
+    p.wpePass = 0;
+    p.effect = 5;
+    p.mode = mode;
+    if (paused) flipPause();
+    if (needsLayout && !testing) updateDesk();
+    fxTime = 0;
+    return true;
+}
+
+void commitMusicEditor() {
+    if (musicEditor.onDesktop) musicDrag::stop(true, false);
+    if (!musicEditor.open) return;
+    int m = clamp(musicEditor.mode, 0, MUSIC_SCENES - 1);
+    musicEditor.draft.clampValues();
+    p.musicLayout[m] = musicEditor.draft;
+    activateMusicOverlay(m);
+    musicEditor.open = false;
+    musicEditor.mockupDragging = false;
+    musicEditor.releaseScratch();
+    settings(true);
+    refreshDesktopMusicOverlay();
+    notify(tr(L"Настройки сцены сохранены", L"Scene layout saved"));
+    if (mainWnd) InvalidateRect(mainWnd, nullptr, FALSE);
+}
+
+void nudgeMusicDraft(int dxUnits, int dyUnits) {
+    if (!musicEditor.open) return;
+    if (musicEditor.draft.isFullSize()) {
+        notify(tr(L"Уменьши размер, чтобы переместить", L"Reduce size to move"), 2200);
+        return;
+    }
+    musicEditor.draft.posX = clamp(musicEditor.draft.posX + dxUnits, 0, 10000);
+    musicEditor.draft.posY = clamp(musicEditor.draft.posY + dyUnits, 0, 10000);
+    if (p.effect == 5 && p.mode == musicEditor.mode) refreshDesktopMusicOverlay();
+    if (mainWnd) InvalidateRect(mainWnd, nullptr, FALSE);
+}
+
 void adjust(Buttons &b, int id, float x, bool commit) {
     for (auto &h : b.hits)
         if (h.id == id) {
             float n = clamp((x - h.x - 4) / max(1.f, h.w - 8), 0.f, 1.f);
+            if (id == A_MUSIC_SIZE || id == A_MUSIC_OPACITY) {
+                if (!musicEditor.open) return;
+                if (id == A_MUSIC_SIZE)
+                    musicEditor.draft.sizePct = clamp(15 + int(lroundf(n * 85.f)), 15, 100);
+                else
+                    musicEditor.draft.opacityPct = clamp(int(lroundf(n * 100.f)), 0, 100);
+                if (p.effect == 5 && p.mode == musicEditor.mode) refreshDesktopMusicOverlay();
+                return;
+            }
+            if (id == A_DOCK_SIZE) {
+                int next = clamp(70 + int(lroundf(n * 80.f)), 70, 150);
+                if (p.size[DOCK] != next) {
+                    p.size[DOCK] = next;
+                    if (dockOverflowMenu.visible) dockOverflowMenu.hide();
+                    layoutDock();
+                    motion.dockNeedsPaint = true;
+                    if (tiles[DOCK].visible) repaint(DOCK);
+                    setTimerRate(16);
+                }
+                if (commit) settings(true);
+                return;
+            }
             int v = int(roundf(n * 100));
             if (id == A_VOLUME)
                 sound.levels(v);
@@ -747,6 +845,20 @@ void flipPause() {
 }
 
 bool trayDownWasOpen = false;
+bool overflowDownWasOpen = false;
+
+POINT overflowAnchorScreen() {
+    auto &d = tiles[DOCK];
+    float z = max(0.25f, d.z);
+    if (d.handle && d.visible) {
+        float lx = overflowBtnX > 0.f ? overflowBtnX : dockWidth() * .5f;
+        float ly = overflowBtnTopY > 0.f ? overflowBtnTopY : float(heights[DOCK]) - 64.f;
+        return {d.x + int(lroundf(lx * z)), d.y + int(lroundf(ly * z))};
+    }
+    POINT cur{};
+    GetCursorPos(&cur);
+    return {cur.x, max(int(area.top) + 80, int(displays::active.rect.bottom) - 52)};
+}
 
 POINT trayAnchorScreen(int id) {
     auto &d = tiles[DOCK];
@@ -783,7 +895,22 @@ void useAction(int id, int kind) {
             showStudio(1);
             return;
         }
-        if(id==commands::fps30){p.fps=30;settings(true);return;}
+        if (id == commands::panelDiagnostics) {
+            p.panelDiagnostics = !p.panelDiagnostics;
+            panelDiag.initialized = false;
+            settings(true);
+            nextCheck = 0;
+            notify(p.panelDiagnostics ? tr(L"Журнал панелей включён", L"Panel diagnostics enabled")
+                                      : tr(L"Журнал панелей выключен", L"Panel diagnostics disabled"));
+            return;
+        }
+        if(id>=commands::fps30 && id<=commands::fpsAuto){
+            constexpr int rates[] = {30,60,90,120,200,0};
+            p.fps = rates[id-commands::fps30];
+            settings(true);
+            setTimerRate(16);
+            return;
+        }
     }
     if (id >= A_MARK && (kind == ISLAND || kind == MUSIC)) {
         auto &marks = music::ui.index.marks(song.key);
@@ -791,23 +918,164 @@ void useAction(int id, int kind) {
             seekTrack(snapshot(song), id - A_MARK);
         return;
     }
-    if(id>A_DAY && id<=A_DAY+31) {
-        auto dt=agenda::month;
-        if(!dt.wYear || id-A_DAY>agenda::days(dt))return;
-        dt.wDay=WORD(id-A_DAY);
-        auto value=agenda::notes[dt.wDay];
-        if(!ask(dateStr(dt,L"d MMMM yyyy"),tr(L"Заметка на дату. Очистите поле для удаления.",L"Note for this date. Clear to delete."),value,240))return;
-        if(value.empty() && !agenda::notes[dt.wDay].empty() && !confirm(tr(L"Удалить заметку?",L"Delete note?")))return;
-        if(!testing && !agenda::write(agenda::noteFile(),dt,value)){
-            notify(tr(L"Не удалось сохранить заметку",L"Could not save note"));return;
+    if (id > A_DAY && id <= A_DAY + 31) {
+        auto dt = agenda::month;
+        if (!dt.wYear || id - A_DAY > agenda::days(dt)) return;
+        dt.wDay = WORD(id - A_DAY);
+        calAnim::openDay(dt);
+        if (tiles[CALENDAR].visible) repaint(CALENDAR);
+        setTimerRate(16);
+        return;
+    }
+    if (id == A_CAL_BACK) {
+        calAnim::closeDay();
+        if (tiles[CALENDAR].visible) repaint(CALENDAR);
+        setTimerRate(16);
+        return;
+    }
+    if (id == A_CAL_NOTE_BACK) {
+        calAnim::closeNote();
+        if (tiles[CALENDAR].visible) repaint(CALENDAR);
+        setTimerRate(16);
+        return;
+    }
+    if (id == A_CAL_PAGE) {
+        calAnim::pageFirst = calAnim::pageFirst ? 0 : 4;
+        if (tiles[CALENDAR].visible) repaint(CALENDAR);
+        return;
+    }
+    if (id == A_CAL_ADD) {
+        if (calAnim::activeDay < 1 || calAnim::activeDay > 31) return;
+        SYSTEMTIME dt = calAnim::activeDate.wYear ? calAnim::activeDate : agenda::month;
+        dt.wDay = WORD(calAnim::activeDay);
+        auto list = agenda::dayList(calAnim::activeDay);
+        if (int(list.size()) >= agenda::MAX_DAY_NOTES) {
+            notify(tr(L"Максимум 8 заметок на одну дату", L"Maximum 8 notes per date"));
+            return;
         }
-        if(agenda::group(agenda::month)==agenda::group(dt))agenda::notes[dt.wDay]=value;
-        repaint(CALENDAR);return;
+        wstring value;
+        if (!ask(dateStr(dt, L"d MMMM yyyy"),
+                 tr(L"Новая заметка на эту дату (до 320 символов)", L"New note for this date (up to 320 chars)"),
+                 value, 320) || value.empty()) return;
+        list.push_back(value);
+        if (!agenda::saveDayList(dt, list)) {
+            notify(tr(L"Не удалось сохранить заметку", L"Could not save note"));
+            return;
+        }
+        calAnim::pageFirst = int(list.size()) > 4 ? 4 : 0;
+        if (tiles[CALENDAR].visible) repaint(CALENDAR);
+        setTimerRate(16);
+        return;
+    }
+    if (id >= A_CAL_EXPAND && id < A_CAL_EXPAND + agenda::MAX_DAY_NOTES) {
+        int idx = id - A_CAL_EXPAND;
+        auto list = agenda::dayList(calAnim::activeDay);
+        if (idx >= 0 && idx < int(list.size())) {
+            int h = computeExpandedNoteHeight(list[idx], widths[CALENDAR]);
+            calAnim::openNote(idx, h);
+            if (tiles[CALENDAR].visible) repaint(CALENDAR);
+            setTimerRate(16);
+        }
+        return;
+    }
+    if (id >= A_CAL_COPY && id < A_CAL_COPY + agenda::MAX_DAY_NOTES) {
+        int idx = id - A_CAL_COPY;
+        auto list = agenda::dayList(calAnim::activeDay);
+        if (idx >= 0 && idx < int(list.size())) {
+            bool copied = island2::state.copyText(list[idx]);
+            if (copied || testing) {
+                calAnim::onCopied(idx, list[idx]);
+                notify(tr(L"Заметка скопирована", L"Note copied"), 1800);
+                if (tiles[CALENDAR].visible) repaint(CALENDAR);
+                setTimerRate(16);
+            }
+        }
+        return;
+    }
+    if (id >= A_CAL_EDIT && id < A_CAL_EDIT + agenda::MAX_DAY_NOTES) {
+        int idx = id - A_CAL_EDIT;
+        if (calAnim::activeDay < 1 || calAnim::activeDay > 31) return;
+        SYSTEMTIME dt = calAnim::activeDate.wYear ? calAnim::activeDate : agenda::month;
+        dt.wDay = WORD(calAnim::activeDay);
+        auto list = agenda::dayList(calAnim::activeDay);
+        if (idx < 0 || idx >= int(list.size())) return;
+        wstring value = list[idx];
+        if (!ask(dateStr(dt, L"d MMMM yyyy"),
+                 tr(L"Изменить заметку. Очистите поле, чтобы удалить.", L"Edit note. Leave empty to delete."),
+                 value, 320)) return;
+        if (value.empty()) {
+            list.erase(list.begin() + idx);
+            if (!agenda::saveDayList(dt, list)) {
+                notify(tr(L"Не удалось удалить заметку", L"Could not delete note"));
+                return;
+            }
+            calAnim::onEraseNote(idx, int(list.size()));
+        } else {
+            list[idx] = value;
+            if (!agenda::saveDayList(dt, list)) {
+                notify(tr(L"Не удалось сохранить заметку", L"Could not save note"));
+                return;
+            }
+            if (calAnim::expandedIdx == idx) {
+                calAnim::openNote(idx, computeExpandedNoteHeight(value, widths[CALENDAR]));
+            }
+        }
+        if (tiles[CALENDAR].visible) repaint(CALENDAR);
+        setTimerRate(16);
+        return;
+    }
+    if (id >= A_CAL_DEL && id < A_CAL_DEL + agenda::MAX_DAY_NOTES) {
+        int idx = id - A_CAL_DEL;
+        if (calAnim::activeDay < 1 || calAnim::activeDay > 31) return;
+        SYSTEMTIME dt = calAnim::activeDate.wYear ? calAnim::activeDate : agenda::month;
+        dt.wDay = WORD(calAnim::activeDay);
+        auto list = agenda::dayList(calAnim::activeDay);
+        if (idx < 0 || idx >= int(list.size())) return;
+        list.erase(list.begin() + idx);
+        if (!agenda::saveDayList(dt, list)) {
+            notify(tr(L"Не удалось удалить заметку", L"Could not delete note"));
+            return;
+        }
+        calAnim::onEraseNote(idx, int(list.size()));
+        if (tiles[CALENDAR].visible) repaint(CALENDAR);
+        setTimerRate(16);
+        return;
     }
     if(id==A_MONTH_BACK || id==A_MONTH_NEXT || id==A_TODAY) {
+        calAnim::closeDay();
         if(id==A_TODAY)agenda::loadMonth(today());
         else agenda::loadMonth(agenda::month,id==A_MONTH_NEXT?1:-1);
         repaint(CALENDAR);return;
+    }
+    if (id == A_COLLAPSE_TASK) {
+        notesAnim::close();
+        if (tiles[NOTES].visible) repaint(NOTES);
+        setTimerRate(16);
+        return;
+    }
+    if (id >= A_COPY_TASK && id < A_COPY_TASK + 8) {
+        int i = id - A_COPY_TASK;
+        if (i >= 0 && i < int(p.tasks.size())) {
+            bool copied = island2::state.copyText(p.tasks[i]);
+            if (copied || testing) {
+                notesAnim::onCopied(i, p.tasks[i], kind == ISLAND);
+                notify(tr(L"Заметка скопирована", L"Note copied"), 1800);
+                if (tiles[NOTES].visible) repaint(NOTES);
+                if (tiles[ISLAND].visible) repaint(ISLAND);
+                setTimerRate(16);
+            }
+        }
+        return;
+    }
+    if (id >= A_EXPAND_TASK && id < A_EXPAND_TASK + 8) {
+        int i = id - A_EXPAND_TASK;
+        if (i >= 0 && i < int(p.tasks.size())) {
+            int h = computeExpandedNoteHeight(p.tasks[i]);
+            notesAnim::toggle(i, h);
+            if (tiles[NOTES].visible) repaint(NOTES);
+            setTimerRate(16);
+        }
+        return;
     }
     if(id==A_TASK_PAGE || (id>=A_DELETE_TASK && id<A_DELETE_TASK+8) ||
        (id>=A_REPEAT_TASK && id<A_REPEAT_TASK+8) || (id>=A_TODO && id<A_TODO+8)){
@@ -867,17 +1135,48 @@ void useAction(int id, int kind) {
         ac = accents[p.accent];
         layout = true;
     } else if (id >= A_EFFECT && id < A_EFFECT + 7) {
+        if (musicEditor.onDesktop) cancelMusicEditor();
         p.effect = id - A_EFFECT;
         layout = true;
     } else if (id >= A_MODE && id < A_MODE + 11) {
+        if (musicEditor.onDesktop) cancelMusicEditor();
         p.mode = id - A_MODE;
         layout = true;
+    } else if (id >= A_MUSIC_ALIGN && id < A_MUSIC_ALIGN + 9) {
+        if (!musicEditor.open) return;
+        if (musicEditor.draft.isFullSize()) {
+            notify(tr(L"Уменьши размер, чтобы переместить", L"Reduce size to move"), 2200);
+            return;
+        }
+        static constexpr int gridVals[3] = {0, 5000, 10000};
+        int cell = id - A_MUSIC_ALIGN;
+        musicEditor.draft.posX = gridVals[cell % 3];
+        musicEditor.draft.posY = gridVals[cell / 3];
+        if (p.effect == 5 && p.mode == musicEditor.mode) refreshDesktopMusicOverlay();
+        InvalidateRect(mainWnd, nullptr, FALSE);
+        return;
     } else if (auto *app = dockApp(id)) {
         clickDockApp(*app);
         return;
     } else if (id == A_OVERFLOW) {
-        trayMenu(DOCK, id);
+        bool wasOpen = std::exchange(overflowDownWasOpen, false);
+        if (dockOverflowMenu.visible || wasOpen) {
+            dockOverflowMenu.hide();
+            return;
+        }
+        if (dockOverflow.empty()) return;
+        winPeek.hide();
+        systray::hideAll();
+        POINT anc = overflowAnchorScreen();
+        dockOverflowMenu.show(dockOverflow, anc.x, anc.y);
+        setTimerRate(16);
         return;
+    } else if (id == A_DOCK_SIZE_85 || id == A_DOCK_SIZE_100 || id == A_DOCK_SIZE_120) {
+        p.size[DOCK] = id == A_DOCK_SIZE_85 ? 85 : id == A_DOCK_SIZE_100 ? 100 : 120;
+        if (dockOverflowMenu.visible) dockOverflowMenu.hide();
+        layoutDock();
+        motion.dockNeedsPaint = true;
+        layout = true;
     } else if (id >= A_UNPIN && id < A_UNPIN + int(pins.size())) {
         auto it = std::find(p.pins.begin(), p.pins.end(), pins[id - A_UNPIN].path);
         if (it == p.pins.end()) return;
@@ -922,10 +1221,10 @@ void useAction(int id, int kind) {
             applyDarkFrame(mainWnd,true,p.light);
             break;
         case A_SCREEN: {
-            modal=true;
+            if (musicEditor.onDesktop) cancelMusicEditor();
+            ScopedModal modalScope(modal);
             bool picked=displays::selectScreen();
-            modal=false;
-            if(!picked) return;
+            if (!picked) return;
             syncTaskbar(true);
             gOrigWorkArea={};
             dockBarFill=false;
@@ -934,6 +1233,7 @@ void useAction(int id, int kind) {
         }
         case A_RECOVER:
         case A_SAFE: {
+            if (musicEditor.onDesktop) cancelMusicEditor();
             bool recover=id==A_RECOVER;
             quick::hide();
             if(showWnd)finishShow();
@@ -1203,7 +1503,8 @@ void useAction(int id, int kind) {
                 return;
             }
             wstring s;
-            if (!ask(id==A_NEW_DAILY?tr(L"Каждый день",L"Every day"):tr(L"Новая задача", L"New task"), tr(L"Хранится локально на этом компьютере", L"Stored locally on this computer"), s, 120) || s.empty()) return;
+            if (!ask(id==A_NEW_DAILY?tr(L"Каждый день",L"Every day"):tr(L"Новая задача", L"New task"), tr(L"Хранится локально на этом компьютере", L"Stored locally on this computer"), s, 320) || s.empty()) return;
+            notesAnim::close();
             agenda::newDay(p,agenda::dateKey(today()));
             int bit=1<<int(p.tasks.size());
             p.done&=~bit;
@@ -1325,19 +1626,56 @@ void useAction(int id, int kind) {
             return;
         case A_VISNEXT:
         case A_VISPREV:
+            if (musicEditor.onDesktop) cancelMusicEditor();
             if (kind == FACE) p.tape = 0;
             p.mode = (p.mode + (id == A_VISNEXT ? 1 : 10)) % 11;
             layout = true;
             break;
         case A_FULL:
+            if (musicEditor.onDesktop) cancelMusicEditor();
             beginShow(1, kind == ISLAND || (kind == STUDIO && (page == 0 || page == 1)));
             return;
+        case A_MUSIC_EDIT:
+            openMusicEditor(p.mode);
+            if (!testing && mainWnd && (!IsWindowVisible(mainWnd) || IsIconic(mainWnd))) showStudio(4);
+            return;
+        case A_MUSIC_CENTER:
+            if (!musicEditor.open) return;
+            musicEditor.draft.posX = 5000;
+            musicEditor.draft.posY = 5000;
+            if (p.effect == 5 && p.mode == musicEditor.mode) refreshDesktopMusicOverlay();
+            InvalidateRect(mainWnd, nullptr, FALSE);
+            return;
+        case A_MUSIC_RESET:
+            if (!musicEditor.open) return;
+            musicEditor.draft = MusicPlacement{};
+            if (p.effect == 5 && p.mode == musicEditor.mode) refreshDesktopMusicOverlay();
+            InvalidateRect(mainWnd, nullptr, FALSE);
+            return;
+        case A_MUSIC_CANCEL:
+            cancelMusicEditor();
+            return;
+        case A_MUSIC_DONE:
+            commitMusicEditor();
+            return;
+        case A_MUSIC_DESK_MOVE: {
+            if (!musicEditor.open) return;
+            if (!deskOn() || !wallRenderActive() || !p.overlays || paused ||
+                p.effect != 5 || p.mode != musicEditor.mode) {
+                notify(tr(L"Сначала примените сцену на рабочий стол",
+                          L"Apply the scene to the desktop first"), 4500);
+                return;
+            }
+            if (musicEditor.draft.isFullSize()) {
+                notify(tr(L"Уменьши размер, чтобы переместить", L"Reduce size to move"), 2600);
+                return;
+            }
+            musicDrag::start();
+            return;
+        }
         case A_MUSIC_WALL:
-            if(!canApplyScene())return;
-            p.wall = p.desk = 1;
-            p.wpePass = 0;
-            p.effect = 5;
-            wallLib::apply();
+            if (musicEditor.onDesktop) cancelMusicEditor();
+            if (!activateMusicOverlay(p.mode)) return;
             layout = true;
             notify(tr(L"Визуализатор включён на рабочем столе", L"Visualizer applied to desktop"));
             break;
@@ -1360,8 +1698,21 @@ void useAction(int id, int kind) {
             Mode want=id==A_AUTO ? (autoStart ? Mode::none : Mode::normal) :
                       (loginStart::mode==Mode::early ? Mode::normal : Mode::early);
             if(loginStart::mode==Mode::anotherCopy) {
-                notify(tr(L"Сначала отключите автозапуск в другой копии TetoDesk",L"Turn off startup in the other TetoDesk installation first"));
-                autoStart=loginStart::refresh();
+                wstring prev = loginStart::otherCopyTarget();
+                wstring q = tr(L"Автозапуск сейчас привязан к другой копии TetoDesk",
+                               L"Startup is currently registered to another copy of TetoDesk");
+                if (!prev.empty()) q += L":\n" + prev;
+                q += tr(L"\n\nПеренести автозапуск на эту версию?",
+                        L"\n\nSwitch startup to this version?");
+                if (!confirm(q)) {
+                    autoStart = loginStart::refresh();
+                } else if (!loginStart::change(want, true)) {
+                    notify(tr(L"Windows не разрешила смену режима. Проверьте автозапуск.",
+                              L"Windows could not change the mode. Check startup settings."));
+                } else {
+                    notify(tr(L"Автозапуск перенесён на текущую версию",
+                              L"Startup switched to this version"));
+                }
             } else if(!loginStart::change(want))
                 notify(tr(L"Windows не разрешила смену режима. Проверьте автозапуск.",L"Windows could not change the mode. Check startup settings."));
             else notify(want==Mode::none ? tr(L"Автозапуск отключён", L"Startup disabled") : tr(L"Автозапуск включён", L"Startup enabled"));
@@ -1440,11 +1791,11 @@ void useAction(int id, int kind) {
                 if (!updater::engine.latest.htmlUrl.empty()) url = updater::engine.latest.htmlUrl;
             }
             updater::engine.hidePopup();
-            run(url);
+            run(updater::sanitizeHtmlUrl(url));
             return;
         }
         case A_FPS:
-            p.fps = p.fps >= 60 ? 30 : p.fps >= 30 ? 15 : 60;
+            p.fps = nextFps(p.fps);
             break;
         case A_SCALE:
             p.scale = p.scale >= 125   ? 75
@@ -1458,6 +1809,7 @@ void useAction(int id, int kind) {
             if (!confirm(tr(L"Сбросить виджеты, оформление и ярлыки дока? Задачи, город и автозапуск сохранятся.", L"Reset widgets, appearance and dock shortcuts? Tasks, city and startup settings will be kept.")))
                 return;
             {
+                if (musicEditor.open) cancelMusicEditor();
                 Pref q;
                 q.tasks = p.tasks;
                 q.done = p.done; q.daily=p.daily; q.taskDay=p.taskDay;

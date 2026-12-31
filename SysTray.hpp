@@ -2,8 +2,10 @@
 #include <uiautomation.h>
 #include <knownfolders.h>
 #include <atomic>
+#include <cwctype>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 // Windows 10 (ToolbarWindow32 + NotifyIconOverflowWindow) & Windows 11 (21H2-26H2 XAML)
 // System Tray bridge + Smoked-Obsidian Teto Tray HUD (`TetoDesk.TrayFlyout.1`).
@@ -18,6 +20,8 @@ struct TrayItem {
     wstring rawName;
     wstring key;
     wstring exePath;
+    DWORD ownerPid = 0;
+    bool verifiedExe = false;
     bool promoted = false;
     bool win10Classic = false;
     int uiaIndex = -1;
@@ -150,9 +154,20 @@ struct RegistryHint {
 };
 
 struct TrayIconResolver {
+    struct IconEntry {
+        std::shared_ptr<DockIcon> icon;
+        uint64_t lastUsed = 0;
+    };
+    static constexpr size_t MAX_ICON_CACHE = 96;
+
     vector<RegistryHint> regHints;
     std::unordered_map<wstring, wstring> procMap; // lower baseName -> full exe path
-    std::unordered_map<wstring, std::shared_ptr<DockIcon>> cache;
+    std::unordered_set<wstring> runningExePaths;  // canonical lowercased full exe paths
+    std::unordered_set<wstring> runningBases;     // lower baseName for every live process
+    std::unordered_set<wstring> unreadableBases;  // lower baseName where OpenProcess failed (e.g. PPL)
+    bool procSnapOk = false;
+    std::unordered_map<wstring, IconEntry> cache;
+    uint64_t cacheTick = 0;
     Ticks regLoadedAt = 0;
 
     static wstring lowerCopy(wstring s) {
@@ -166,66 +181,26 @@ struct TrayIconResolver {
         return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
     }
 
-    void refreshRegistryIfNeeded() {
-        Ticks n = now();
-        if (regLoadedAt && n < regLoadedAt + 30000) return;
-        regLoadedAt = n;
-        regHints.clear();
-        HKEY root = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &root) != ERROR_SUCCESS)
-            return;
-        wchar_t subName[128]{};
-        for (DWORD idx = 0; ; ++idx) {
-            DWORD subLen = 128;
-            if (RegEnumKeyExW(root, idx, subName, &subLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
-                break;
-            HKEY sub = nullptr;
-            if (RegOpenKeyExW(root, subName, 0, KEY_READ, &sub) != ERROR_SUCCESS) continue;
-            wchar_t exeBuf[1024]{}, tipBuf[512]{};
-            DWORD exeLen = sizeof(exeBuf), tipLen = sizeof(tipBuf), type = 0;
-            bool hasExe = RegQueryValueExW(sub, L"ExecutablePath", nullptr, &type, (BYTE *)exeBuf, &exeLen) == ERROR_SUCCESS &&
-                          (type == REG_SZ || type == REG_EXPAND_SZ);
-            bool hasTip = RegQueryValueExW(sub, L"InitialTooltip", nullptr, &type, (BYTE *)tipBuf, &tipLen) == ERROR_SUCCESS &&
-                          (type == REG_SZ || type == REG_EXPAND_SZ);
-            RegCloseKey(sub);
-            if (!hasExe) continue;
-            wstring expanded = expandKnownFolderPath(exeBuf);
-            if (!fileExists(expanded)) continue;
-            RegistryHint h;
-            h.exePath = std::move(expanded);
-            h.lowerBase = lowerCopy(baseName(h.exePath));
-            if (hasTip) h.lowerTip = lowerCopy(trimWs(tipBuf));
-            regHints.push_back(std::move(h));
+    static bool containsWord(const wstring &haystack, const wchar_t *needle) {
+        if (!needle || !*needle || haystack.empty()) return false;
+        const size_t nlen = wcslen(needle);
+        size_t pos = 0;
+        while ((pos = haystack.find(needle, pos)) != wstring::npos) {
+            bool leftOk = (pos == 0) || !iswalnum(haystack[pos - 1]);
+            bool rightOk = (pos + nlen >= haystack.size()) || !iswalnum(haystack[pos + nlen]);
+            if (leftOk && rightOk) return true;
+            pos += 1;
         }
-        RegCloseKey(root);
+        return false;
     }
 
-    void refreshProcesses() {
-        procMap.clear();
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap == INVALID_HANDLE_VALUE) return;
-        PROCESSENTRY32W pe{};
-        pe.dwSize = sizeof(pe);
-        if (Process32FirstW(snap, &pe)) {
-            do {
-                wstring bn = lowerCopy(baseName(pe.szExeFile));
-                if (bn.empty() || procMap.count(bn)) continue;
-                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-                if (!hp) continue;
-                wstring path = taskbar::imagePath(hp);
-                CloseHandle(hp);
-                if (!path.empty()) procMap.emplace(std::move(bn), std::move(path));
-            } while (Process32NextW(snap, &pe));
-        }
-        CloseHandle(snap);
+    static bool startsWithBoundary(const wstring &s, const wstring &prefix) {
+        if (prefix.empty() || s.size() <= prefix.size()) return false;
+        if (s.rfind(prefix, 0) != 0) return false;
+        return !iswalnum(s[prefix.size()]);
     }
 
-    wstring matchExe(const wstring &displayName, const wstring &rawName) {
-        wstring ln = lowerCopy(displayName);
-        wstring lr = lowerCopy(trimWs(rawName));
-        if (ln.empty()) return {};
-
-        // 1. High-confidence known aliases for popular tray processes
+    static const wchar_t *matchCuratedAlias(const wstring &ln, const wstring &lr) {
         static const struct { const wchar_t *needle; const wchar_t *proc; } kAliases[] = {
             {L"teto desk", L"tetodesk"},
             {L"диспетчер задач", L"taskmgr"},
@@ -246,24 +221,174 @@ struct TrayIconResolver {
             {L"nvidia", L"nvidia overlay"},
             {L"happ", L"happ"},
             {L"spotify", L"spotify"},
+            {L"obs studio", L"obs64"},
+            {L"obs64", L"obs64"},
             {L"obs", L"obs64"},
+            {L"onedrive", L"onedrive"},
         };
         for (auto &a : kAliases) {
-            if (ln.find(a.needle) != wstring::npos || lr.find(a.needle) != wstring::npos) {
-                auto it = procMap.find(a.proc);
-                if (it != procMap.end() && fileExists(it->second)) return it->second;
+            if (containsWord(ln, a.needle) || containsWord(lr, a.needle)) return a.proc;
+        }
+        return nullptr;
+    }
+
+    static bool readRegString(HKEY sub, const wchar_t *valName, wstring &out) {
+        out.clear();
+        wchar_t buf[1024]{};
+        DWORD bytes = sizeof(buf) - sizeof(wchar_t);
+        DWORD type = 0;
+        if (RegQueryValueExW(sub, valName, nullptr, &type, reinterpret_cast<BYTE *>(buf), &bytes) != ERROR_SUCCESS)
+            return false;
+        if (type != REG_SZ && type != REG_EXPAND_SZ) return false;
+        size_t chars = min<size_t>(bytes / sizeof(wchar_t), std::size(buf) - 1);
+        buf[chars] = L'\0';
+        out.assign(buf, wcsnlen(buf, chars));
+        if (type == REG_EXPAND_SZ && out.find(L'%') != wstring::npos) {
+            DWORD needed = ExpandEnvironmentStringsW(out.c_str(), nullptr, 0);
+            if (needed > 1 && needed <= 4096) {
+                wstring expanded(needed, L'\0');
+                DWORD written = ExpandEnvironmentStringsW(out.c_str(), expanded.data(), needed);
+                if (written > 0 && written <= needed) {
+                    expanded.resize(wcsnlen(expanded.c_str(), written));
+                    out = std::move(expanded);
+                }
+            }
+        }
+        return !out.empty();
+    }
+
+    void refreshRegistryIfNeeded() {
+        Ticks n = now();
+        if (regLoadedAt && n < regLoadedAt + 30000) return;
+        regLoadedAt = n;
+        regHints.clear();
+        HKEY root = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &root) != ERROR_SUCCESS)
+            return;
+        wchar_t subName[128]{};
+        for (DWORD idx = 0; ; ++idx) {
+            DWORD subLen = 128;
+            if (RegEnumKeyExW(root, idx, subName, &subLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+                break;
+            HKEY sub = nullptr;
+            if (RegOpenKeyExW(root, subName, 0, KEY_READ, &sub) != ERROR_SUCCESS) continue;
+            wstring exeRaw, tipRaw;
+            bool hasExe = readRegString(sub, L"ExecutablePath", exeRaw);
+            bool hasTip = readRegString(sub, L"InitialTooltip", tipRaw);
+            RegCloseKey(sub);
+            if (!hasExe) continue;
+            wstring expanded = expandKnownFolderPath(exeRaw);
+            if (!fileExists(expanded)) continue;
+            RegistryHint h;
+            h.exePath = std::move(expanded);
+            h.lowerBase = lowerCopy(baseName(h.exePath));
+            if (hasTip) h.lowerTip = lowerCopy(trimWs(tipRaw));
+            regHints.push_back(std::move(h));
+        }
+        RegCloseKey(root);
+    }
+
+    void refreshProcesses() {
+        procMap.clear();
+        runningExePaths.clear();
+        runningBases.clear();
+        unreadableBases.clear();
+        procSnapOk = false;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return;
+        procSnapOk = true;
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                wstring bn = lowerCopy(baseName(pe.szExeFile));
+                if (bn.empty()) continue;
+                runningBases.insert(bn);
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                if (!hp) {
+                    unreadableBases.insert(bn);
+                    continue;
+                }
+                wstring path = taskbar::imagePath(hp);
+                CloseHandle(hp);
+                if (path.empty()) {
+                    unreadableBases.insert(bn);
+                    continue;
+                }
+                runningExePaths.insert(taskbar::canonical(path));
+                if (!procMap.count(bn)) procMap.emplace(std::move(bn), std::move(path));
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+
+    bool isExeRunning(const wstring &exePath) const {
+        if (!procSnapOk || exePath.empty()) return true;
+        wstring canon = taskbar::canonical(exePath);
+        if (runningExePaths.count(canon)) return true;
+        wstring bn = lowerCopy(baseName(exePath));
+        if (!runningBases.count(bn)) return false;
+        // If any live process with this basename denied OpenProcess (e.g. PPL/elevated), keep conservatively.
+        if (unreadableBases.count(bn)) return true;
+        return false;
+    }
+
+    // Resolves exePath for visual icons. Sets *verifiedOut = true ONLY for high-confidence
+    // kill-safe identities (curated alias table or exact/unambiguous NotifyIconSettings InitialTooltip);
+    // fuzzy basename/3-char substring scans are strictly visual-only (*verifiedOut = false).
+    wstring matchExe(const wstring &displayName, const wstring &rawName, bool *verifiedOut = nullptr) {
+        if (verifiedOut) *verifiedOut = false;
+        wstring ln = lowerCopy(displayName);
+        wstring lr = lowerCopy(trimWs(rawName));
+        if (ln.empty()) return {};
+
+        // 1. VERIFIED: High-confidence curated alias table
+        if (const wchar_t *aliasProc = matchCuratedAlias(ln, lr)) {
+            if (auto it = procMap.find(aliasProc); it != procMap.end() && fileExists(it->second)) {
+                if (verifiedOut) *verifiedOut = true;
+                return it->second;
+            }
+            for (auto &h : regHints) {
+                if (h.lowerBase == aliasProc && fileExists(h.exePath)) {
+                    if (verifiedOut) *verifiedOut = true;
+                    return h.exePath;
+                }
             }
         }
 
-        // 2. Exact or prefix InitialTooltip match in NotifyIconSettings
+        // 2. VERIFIED: Exact InitialTooltip match in NotifyIconSettings
         for (auto &h : regHints) {
-            if (!h.lowerTip.empty() && (h.lowerTip == ln || ln.rfind(h.lowerTip, 0) == 0 ||
-                                        h.lowerTip.rfind(ln, 0) == 0)) {
+            if (!h.lowerTip.empty() && (h.lowerTip == ln || h.lowerTip == lr)) {
+                if (verifiedOut) *verifiedOut = true;
                 return h.exePath;
             }
         }
+        // 2b. VERIFIED: Unambiguous boundary-delimited prefix match where live tooltip starts with InitialTooltip
+        //     (e.g. InitialTooltip="Telegram Desktop", live="Telegram Desktop (42)")
+        wstring prefixMatch;
+        bool prefixAmbiguous = false;
+        for (auto &h : regHints) {
+            if (h.lowerTip.size() >= 4 &&
+                (startsWithBoundary(ln, h.lowerTip) || startsWithBoundary(lr, h.lowerTip))) {
+                if (prefixMatch.empty()) {
+                    prefixMatch = h.exePath;
+                } else if (_wcsicmp(prefixMatch.c_str(), h.exePath.c_str()) != 0) {
+                    prefixAmbiguous = true;
+                    break;
+                }
+            }
+        }
+        if (!prefixMatch.empty() && !prefixAmbiguous) {
+            if (verifiedOut) *verifiedOut = true;
+            return prefixMatch;
+        }
 
-        // 3. Running process basename match
+        // 3. VISUAL-ONLY (never verified for kill): reverse prefix InitialTooltip & running process basename scan
+        for (auto &h : regHints) {
+            if (h.lowerTip.size() >= 4 && ln.size() >= 4 && startsWithBoundary(h.lowerTip, ln)) {
+                return h.exePath;
+            }
+        }
         if (auto it = procMap.find(ln); it != procMap.end()) return it->second;
         wstring firstTok = ln;
         if (auto sp = firstTok.find(L' '); sp != wstring::npos) firstTok.resize(sp);
@@ -275,11 +400,13 @@ struct TrayIconResolver {
             }
         }
 
-        // 4. NotifyIconSettings exe basename match
-        for (auto &h : regHints) {
-            if (h.lowerBase.size() >= 4 &&
-                (ln.find(h.lowerBase) != wstring::npos || h.lowerBase.find(firstTok) != wstring::npos))
-                return h.exePath;
+        // 4. VISUAL-ONLY (never verified for kill): NotifyIconSettings exe basename match
+        if (firstTok.size() >= 3) {
+            for (auto &h : regHints) {
+                if (h.lowerBase.size() >= 4 &&
+                    (ln.find(h.lowerBase) != wstring::npos || h.lowerBase.find(firstTok) != wstring::npos))
+                    return h.exePath;
+            }
         }
         return {};
     }
@@ -287,7 +414,11 @@ struct TrayIconResolver {
     std::shared_ptr<const DockIcon> loadIcon(const wstring &exePath) {
         if (exePath.empty()) return {};
         wstring key = taskbar::canonical(exePath);
-        if (auto it = cache.find(key); it != cache.end()) return it->second;
+        ++cacheTick;
+        if (auto it = cache.find(key); it != cache.end()) {
+            it->second.lastUsed = cacheTick;
+            return it->second.icon;
+        }
         SHFILEINFOW sfi{};
         if (!SHGetFileInfoW(exePath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) || !sfi.hIcon)
             return {};
@@ -299,20 +430,90 @@ struct TrayIconResolver {
         }
         DestroyIcon(sfi.hIcon);
         if (!icon->img) return {};
-        cache.emplace(std::move(key), icon);
+        if (cache.size() >= MAX_ICON_CACHE) {
+            auto oldest = cache.begin();
+            for (auto it = cache.begin(); it != cache.end(); ++it) {
+                if (it->second.lastUsed < oldest->second.lastUsed) oldest = it;
+            }
+            if (oldest != cache.end()) cache.erase(oldest);
+        }
+        cache.emplace(std::move(key), IconEntry{icon, cacheTick});
         return icon;
+    }
+
+    void pruneCache(uint64_t maxAge = 240) {
+        if (cache.size() <= 48) return;
+        for (auto it = cache.begin(); it != cache.end();) {
+            if (cacheTick > it->second.lastUsed + maxAge)
+                it = cache.erase(it);
+            else
+                ++it;
+        }
+        while (cache.size() > MAX_ICON_CACHE) {
+            auto oldest = cache.begin();
+            for (auto it = cache.begin(); it != cache.end(); ++it) {
+                if (it->second.lastUsed < oldest->second.lastUsed) oldest = it;
+            }
+            if (oldest == cache.end()) break;
+            cache.erase(oldest);
+        }
     }
 
     void clear() {
         cache.clear();
+        cacheTick = 0;
         regHints.clear();
         procMap.clear();
+        runningExePaths.clear();
+        runningBases.clear();
+        unreadableBases.clear();
+        procSnapOk = false;
         regLoadedAt = 0;
     }
 };
 
+inline std::atomic<bool> trayShuttingDown{false};
+inline std::mutex closeThreadsLock;
+inline vector<HANDLE> closeThreads;
+
+inline void reapCloseThreadsLocked() {
+    closeThreads.erase(std::remove_if(closeThreads.begin(), closeThreads.end(), [](HANDLE h) {
+        if (!h) return true;
+        if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+            CloseHandle(h);
+            return true;
+        }
+        return false;
+    }), closeThreads.end());
+}
+
+inline void joinCloseThreads() {
+    trayShuttingDown.store(true, std::memory_order_release);
+    vector<HANDLE> pending;
+    {
+        std::lock_guard<std::mutex> g(closeThreadsLock);
+        pending.swap(closeThreads);
+    }
+    for (HANDLE h : pending) {
+        if (!h) continue;
+        WaitForSingleObject(h, INFINITE);
+        CloseHandle(h);
+    }
+}
+
+inline wstring normalizeTrayPrefix(const wstring &displayName) {
+    wstring s = TrayIconResolver::lowerCopy(trimWs(displayName));
+    if (s.empty()) return {};
+    // Strip trailing parenthesized unread/status counters like "telegram desktop (123)"
+    if (auto p = s.find(L" ("); p != wstring::npos && p >= 3) s.resize(p);
+    for (const wchar_t *sep : {L" · ", L" - ", L" | ", L": "}) {
+        if (auto p = s.find(sep); p != wstring::npos && p >= 3) s.resize(p);
+    }
+    return trimWs(s);
+}
+
 struct Engine {
-    enum class CmdKind { None, Scan, HydrateAndScan, OpenOverflow, CloseOverflow, InvokeItem, RightClickItem };
+    enum class CmdKind { None, Scan, OpenOverflow, CloseOverflow, InvokeItem, RightClickItem };
     struct Command {
         CmdKind kind = CmdKind::None;
         int anchorX = 0, anchorTopY = 0;
@@ -320,14 +521,17 @@ struct Engine {
         bool win10Classic = false;
         int uiaIndex = -1;
         wstring expectedName;
+        wstring expectedDisplay;
     };
 
     std::mutex lock;
     HANDLE thread = nullptr, wake = nullptr;
-    HWND target = nullptr;
+    DWORD threadId = 0;
+    std::atomic<HWND> target{nullptr};
     std::atomic<bool> stopping{false};
     std::atomic<bool> overflowOpen{false};
-    std::atomic<bool> hydrating{false};
+    std::atomic<Ticks> anchorUntilAtomic{0};
+    std::atomic<HWND> requestedOverflow{nullptr};
     std::atomic<bool> hasChevronFlag{false};
     std::atomic<bool> win10TrayMode{false};
     std::atomic<int> totalCount{0};
@@ -346,6 +550,23 @@ struct Engine {
     int anchorX = 0, anchorTopY = 0;
     Ticks anchorUntil = 0;
     bool needRescan = false;
+    Ticks scanAfterOpen = 0;
+    Ticks overflowVisibleSince = 0;
+    HWND cachedTray = nullptr;
+    vector<TrayItem> cachedOverflow;
+    Ticks cachedAt = 0;
+
+    bool isRequestedOverflow(HWND h) const {
+        if (!h) return false;
+        HWND req = requestedOverflow.load(std::memory_order_acquire);
+        if (req && req == h) return true;
+        Ticks until = anchorUntilAtomic.load(std::memory_order_acquire);
+        if (until && now() <= until) {
+            wchar_t cls[64]{};
+            if (GetClassNameW(h, cls, 64) && isOverflowClass(cls)) return true;
+        }
+        return false;
+    }
 
     static HWND findTrayBridge(HWND top) {
         if (!top || !IsWindow(top)) return nullptr;
@@ -411,7 +632,8 @@ struct Engine {
         if (GetMonitorInfoW(mon, &mi)) bounds = mi.rcMonitor;
         POINT dst = clampPopupPos(anchorX, anchorTopY, ow, oh, bounds, 8);
         if (abs(r.left - dst.x) > 1 || abs(r.top - dst.y) > 1) {
-            SetWindowPos(ov, HWND_TOPMOST, dst.x, dst.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(ov, HWND_TOPMOST, dst.x, dst.y, 0, 0,
+                         SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
     }
 
@@ -419,29 +641,33 @@ struct Engine {
         if (!instance || !hwnd || idObj != OBJID_WINDOW || idChild != CHILDID_SELF) return;
         wchar_t cls[64]{};
         if (!GetClassNameW(hwnd, cls, 64) || !isOverflowClass(cls)) return;
+        HWND notifyTarget = instance->target.load(std::memory_order_acquire);
         if (ev == EVENT_OBJECT_SHOW || ev == EVENT_OBJECT_LOCATIONCHANGE) {
             if (IsWindowVisible(hwnd)) {
-                if (instance->hydrating.load()) {
-                    SetWindowPos(hwnd, HWND_BOTTOM, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-                    return;
-                }
                 instance->overflowOpen = true;
+                if (!instance->overflowVisibleSince) instance->overflowVisibleSince = now();
                 if (instance->anchorActive && now() <= instance->anchorUntil) {
+                    if (ev == EVENT_OBJECT_SHOW)
+                        instance->requestedOverflow.store(hwnd, std::memory_order_release);
                     instance->positionOverflowWindow(hwnd);
                 } else {
                     instance->anchorActive = false;
+                    instance->anchorUntilAtomic.store(0, std::memory_order_release);
                 }
                 if (ev == EVENT_OBJECT_SHOW) {
-                    instance->needRescan = true;
-                    if (instance->target) PostMessageW(instance->target, wmSysTray, 1, 0);
+                    // Give Explorer time to populate the UIA tree after an explicit open.
+                    instance->scanAfterOpen = now() + 100;
+                    if (notifyTarget) PostMessageW(notifyTarget, wmSysTray, 1, 0);
                 }
             }
         } else if (ev == EVENT_OBJECT_HIDE) {
-            if (instance->hydrating.load()) return;
+            instance->requestedOverflow.store(nullptr, std::memory_order_release);
             instance->overflowOpen = false;
+            instance->overflowVisibleSince = 0;
             instance->anchorActive = false;
+            instance->anchorUntilAtomic.store(0, std::memory_order_release);
             instance->lastOverflowHideAt = now();
-            if (instance->target) PostMessageW(instance->target, wmSysTray, 0, 0);
+            if (notifyTarget) PostMessageW(notifyTarget, wmSysTray, 0, 0);
         }
     }
 
@@ -531,7 +757,8 @@ struct Engine {
         return fallback;
     }
 
-    void appendResolvedItem(const wstring &rawName, bool promoted, bool win10Classic, int idx, vector<TrayItem> &out) {
+    void appendResolvedItem(const wstring &rawName, bool promoted, bool win10Classic, int idx,
+                            vector<TrayItem> &out, DWORD ownerPid = 0) {
         TrayItem item;
         item.rawName = rawName;
         parseTrayLabel(item.rawName, item.name, item.tooltip);
@@ -541,7 +768,21 @@ struct Engine {
         item.key = (promoted ? L"p:" : L"o:") + num(idx) + L":" + item.name;
         wstring lowerN = TrayIconResolver::lowerCopy(item.name + L" " + item.rawName);
         item.glyph = semanticGlyph(lowerN);
-        item.exePath = resolver.matchExe(item.name, item.rawName);
+        if (ownerPid != 0 && ownerPid != GetCurrentProcessId()) {
+            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ownerPid);
+            if (hp) {
+                wstring ep = taskbar::imagePath(hp);
+                CloseHandle(hp);
+                if (!ep.empty() && TrayIconResolver::fileExists(ep)) {
+                    item.ownerPid = ownerPid;
+                    item.exePath = std::move(ep);
+                    item.verifiedExe = true;
+                }
+            }
+        }
+        if (item.exePath.empty()) {
+            item.exePath = resolver.matchExe(item.name, item.rawName, &item.verifiedExe);
+        }
         item.icon = resolver.loadIcon(item.exePath);
         out.push_back(std::move(item));
     }
@@ -592,6 +833,8 @@ struct Engine {
         v.lVal = UIA_ButtonControlTypeId;
         uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &cond);
 
+        DWORD toolbarPid = 0;
+        GetWindowThreadProcessId(toolbarHwnd, &toolbarPid);
         IUIAutomationElementArray *arr = nullptr;
         if (cond && SUCCEEDED(root->FindAll(TreeScope_Children, cond, &arr)) && arr) {
             int len = 0;
@@ -604,7 +847,13 @@ struct Engine {
                 el->get_CurrentName(&nm);
                 wstring raw = nm ? wstring(nm) : wstring();
                 if (nm) SysFreeString(nm);
-                appendResolvedItem(raw, promoted, true, i, out);
+                DWORD ownerPid = 0;
+                int elPid = 0;
+                if (SUCCEEDED(el->get_CurrentProcessId(&elPid)) && elPid > 0 &&
+                    DWORD(elPid) != toolbarPid && DWORD(elPid) != GetCurrentProcessId()) {
+                    ownerPid = DWORD(elPid);
+                }
+                appendResolvedItem(raw, promoted, true, i, out, ownerPid);
                 el->Release();
             }
             arr->Release();
@@ -613,50 +862,8 @@ struct Engine {
         root->Release();
     }
 
-    void hydrateWin11OverflowOffscreen() {
-        if (!uia || !hasWin11XamlTray() || FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) return;
-        IUIAutomationElement *chev = findChevronElement();
-        if (!chev) return;
-        IUIAutomationInvokePattern *inv = nullptr;
-        if (SUCCEEDED(chev->GetCurrentPatternAs(UIA_InvokePatternId, IID_IUIAutomationInvokePattern, (void **)&inv)) && inv) {
-            hydrating = true;
-            if (SUCCEEDED(inv->Invoke())) {
-                HWND ov = nullptr;
-                Ticks end = now() + 260;
-                while (!stopping && now() < end) {
-                    MSG msg{};
-                    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    ov = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
-                    if (ov && IsWindowVisible(ov)) {
-                        SetWindowPos(ov, HWND_BOTTOM, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-                        break;
-                    }
-                    Sleep(5);
-                }
-                if (ov) {
-                    // Close cleanly so Explorer keeps TopLevelWindowForOverflowXamlIsland cached in hidden state.
-                    inv->Invoke();
-                    Ticks closeEnd = now() + 220;
-                    while (!stopping && IsWindowVisible(ov) && now() < closeEnd) {
-                        MSG msg{};
-                        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                            TranslateMessage(&msg);
-                            DispatchMessageW(&msg);
-                        }
-                        Sleep(6);
-                    }
-                }
-            }
-            inv->Release();
-            hydrating = false;
-        }
-        chev->Release();
-    }
-
-    void doScan(bool afterHydrate = false) {
+    // Reading the tray must never toggle Explorer's menu or move its window.
+    void doScan() {
         if (!uia || stopping) return;
         resolver.refreshRegistryIfNeeded();
         resolver.refreshProcesses();
@@ -675,7 +882,52 @@ struct Engine {
             snap->promotedCount = int(snap->items.size());
 
             HWND ov = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
-            if (ov) collectWin11NotifyItems(ov, false, snap->items);
+            vector<TrayItem> overflow;
+            if (ov) collectWin11NotifyItems(ov, false, overflow);
+            const Ticks current = now();
+            const bool ovVisible = ov && IsWindowVisible(ov);
+            if (ovVisible) {
+                if (!overflowVisibleSince) overflowVisibleSince = current;
+            } else {
+                overflowVisibleSince = 0;
+            }
+            if (cachedTray != tray) {
+                cachedTray = tray;
+                cachedOverflow.clear();
+                cachedAt = 0;
+                overflowVisibleSince = ovVisible ? current : 0;
+            }
+            if (!overflow.empty()) {
+                cachedOverflow = std::move(overflow);
+                cachedAt = current;
+            } else if (ovVisible) {
+                // Only clear cached overflow once the visible overflow host has settled (>300ms).
+                if (overflowVisibleSince && current >= overflowVisibleSince &&
+                    (current - overflowVisibleSince) > 300) {
+                    cachedOverflow.clear();
+                }
+            } else {
+                // Hidden XAML overflow hosts unload their children indefinitely; never wipe on a 60s timer.
+                // Prune cached items only if their verified owning process exited.
+                cachedOverflow.erase(std::remove_if(cachedOverflow.begin(), cachedOverflow.end(),
+                    [&](const TrayItem &item) {
+                        return item.verifiedExe && !item.exePath.empty() && !resolver.isExeRunning(item.exePath);
+                    }), cachedOverflow.end());
+            }
+            // Hidden XAML hosts may unload their children between scans.
+            for (const auto &item : cachedOverflow) {
+                bool promoted = std::any_of(snap->items.begin(), snap->items.begin()+snap->promotedCount,
+                    [&](const TrayItem &other) {
+                        if (!item.rawName.empty() && other.rawName == item.rawName) return true;
+                        if (!item.name.empty() && other.name == item.name) {
+                            if (!item.exePath.empty() && !other.exePath.empty())
+                                return !_wcsicmp(item.exePath.c_str(), other.exePath.c_str());
+                            return true;
+                        }
+                        return false;
+                    });
+                if (!promoted) snap->items.push_back(item);
+            }
             snap->overflowCount = int(snap->items.size()) - snap->promotedCount;
         } else {
             HWND btn = findWin10ChevronBtn();
@@ -690,6 +942,7 @@ struct Engine {
             snap->overflowCount = int(snap->items.size()) - snap->promotedCount;
         }
 
+        resolver.pruneCache();
         win10TrayMode = snap->win10Mode;
         hasChevronFlag = snap->hasChevron;
         promotedItemCount = snap->promotedCount;
@@ -700,19 +953,25 @@ struct Engine {
             snap->revision = ++revision;
             latest = std::move(snap);
         }
-        if (target) PostMessageW(target, wmSysTray, afterHydrate ? 4 : 3, 0);
+        if (HWND notifyTarget = target.load(std::memory_order_acquire))
+            PostMessageW(notifyTarget, wmSysTray, 3, 0);
     }
 
     void doOpenOverflow(int ax, int ay) {
         HWND ov = findOverflowHwnd();
+        HWND notifyTarget = target.load(std::memory_order_acquire);
         anchorX = ax;
         anchorTopY = ay;
         anchorActive = true;
         anchorUntil = now() + 1000;
+        anchorUntilAtomic.store(anchorUntil, std::memory_order_release);
         if (ov && IsWindowVisible(ov)) {
             overflowOpen = true;
-            positionOverflowWindow(ov);
-            if (target) PostMessageW(target, wmSysTray, 1, 0);
+            if (!overflowVisibleSince) overflowVisibleSince = now();
+            anchorActive = false;
+            anchorUntilAtomic.store(0, std::memory_order_release);
+            doScan();
+            if (notifyTarget) PostMessageW(notifyTarget, wmSysTray, 1, 0);
             return;
         }
 
@@ -736,8 +995,9 @@ struct Engine {
 
         if (!invoked) {
             anchorActive = false;
+            anchorUntilAtomic.store(0, std::memory_order_release);
             doScan();
-            if (target) PostMessageW(target, wmSysTray, 2, MAKELPARAM(ax, ay));
+            if (notifyTarget) PostMessageW(notifyTarget, wmSysTray, 2, MAKELPARAM(ax, ay));
             return;
         }
         Ticks end = now() + 260;
@@ -749,9 +1009,12 @@ struct Engine {
             }
             ov = findOverflowHwnd();
             if (ov && IsWindowVisible(ov)) {
+                requestedOverflow.store(ov, std::memory_order_release);
                 overflowOpen = true;
+                if (!overflowVisibleSince) overflowVisibleSince = now();
+                scanAfterOpen = now() + 100;
                 positionOverflowWindow(ov);
-                if (target) PostMessageW(target, wmSysTray, 1, 0);
+                if (notifyTarget) PostMessageW(notifyTarget, wmSysTray, 1, 0);
                 break;
             }
             Sleep(6);
@@ -760,12 +1023,17 @@ struct Engine {
 
     void doCloseOverflow() {
         anchorActive = false;
+        anchorUntilAtomic.store(0, std::memory_order_release);
         HWND ov = findOverflowHwnd();
+        HWND owned = requestedOverflow.exchange(nullptr, std::memory_order_acq_rel);
         if (!ov || !IsWindowVisible(ov)) {
             overflowOpen = false;
-            if (target) PostMessageW(target, wmSysTray, 0, 0);
+            overflowVisibleSince = 0;
+            if (HWND notifyTarget = target.load(std::memory_order_acquire))
+                PostMessageW(notifyTarget, wmSysTray, 0, 0);
             return;
         }
+        if (owned != ov) return;
         if (hasWin11XamlTray()) {
             IUIAutomationElement *chev = findChevronElement();
             if (chev) {
@@ -781,10 +1049,83 @@ struct Engine {
             SendMessageTimeoutW(btn, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 150, nullptr);
             return;
         }
-        ShowWindow(ov, SW_HIDE);
     }
 
-    void doActivateWin10Item(bool promoted, int uiaIndex, const wstring &expectedName, bool rightClick) {
+    static IUIAutomationElement *findMatchingElement(IUIAutomationElementArray *arr,
+                                                     const wstring &expectedName,
+                                                     const wstring &expectedDisplay,
+                                                     int uiaIndex) {
+        if (!arr) return nullptr;
+        int len = 0;
+        arr->get_Length(&len);
+        if (len <= 0) return nullptr;
+
+        if (expectedName.empty() && expectedDisplay.empty()) {
+            IUIAutomationElement *chosen = nullptr;
+            if (uiaIndex >= 0 && uiaIndex < len) arr->GetElement(uiaIndex, &chosen);
+            return chosen;
+        }
+
+        wstring targetDisp = expectedDisplay;
+        if (targetDisp.empty() && !expectedName.empty()) {
+            wstring dummyTip;
+            parseTrayLabel(expectedName, targetDisp, dummyTip);
+        }
+        wstring targetDispLow = TrayIconResolver::lowerCopy(trimWs(targetDisp));
+        if (targetDispLow == L"фоновое приложение" || targetDispLow == L"background app")
+            targetDispLow.clear();
+        wstring targetPref = normalizeTrayPrefix(targetDispLow);
+
+        IUIAutomationElement *best = nullptr;
+        int bestScore = 0;
+        bool bestAtIdx = false;
+
+        for (int i = 0; i < len; ++i) {
+            IUIAutomationElement *el = nullptr;
+            if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+            BSTR nm = nullptr;
+            el->get_CurrentName(&nm);
+            wstring elRaw = nm ? wstring(nm) : wstring();
+            if (nm) SysFreeString(nm);
+
+            if (!expectedName.empty() && elRaw == expectedName) {
+                if (best) best->Release();
+                return el;
+            }
+
+            if (!targetDispLow.empty() && !elRaw.empty()) {
+                wstring elDisp, elTip;
+                parseTrayLabel(elRaw, elDisp, elTip);
+                wstring elDispLow = TrayIconResolver::lowerCopy(trimWs(elDisp));
+                wstring elPref = normalizeTrayPrefix(elDispLow);
+                int score = 0;
+                if (elDispLow == targetDispLow) {
+                    score = 3;
+                } else if (targetPref.size() >= 3 && elPref == targetPref) {
+                    score = 2;
+                } else if (targetPref.size() >= 3 &&
+                           (TrayIconResolver::startsWithBoundary(elDispLow, targetPref) ||
+                            (elPref.size() >= 3 && TrayIconResolver::startsWithBoundary(targetDispLow, elPref)))) {
+                    score = 1;
+                }
+                if (score > 0) {
+                    bool atIdx = (i == uiaIndex);
+                    if (score > bestScore || (score == bestScore && atIdx && !bestAtIdx)) {
+                        if (best) best->Release();
+                        best = el;
+                        best->AddRef();
+                        bestScore = score;
+                        bestAtIdx = atIdx;
+                    }
+                }
+            }
+            el->Release();
+        }
+        return best;
+    }
+
+    void doActivateWin10Item(bool promoted, int uiaIndex, const wstring &expectedName,
+                             const wstring &expectedDisplay, bool rightClick) {
         if (!uia) return;
         HWND tb = findWin10Toolbar(!promoted);
         if (!tb || !IsWindow(tb)) return;
@@ -799,24 +1140,7 @@ struct Engine {
 
         IUIAutomationElementArray *arr = nullptr;
         if (cond && SUCCEEDED(root->FindAll(TreeScope_Children, cond, &arr)) && arr) {
-            int len = 0;
-            arr->get_Length(&len);
-            IUIAutomationElement *chosen = nullptr;
-            if (!expectedName.empty()) {
-                for (int i = 0; i < len && !chosen; ++i) {
-                    IUIAutomationElement *el = nullptr;
-                    if (FAILED(arr->GetElement(i, &el)) || !el) continue;
-                    BSTR nm = nullptr;
-                    el->get_CurrentName(&nm);
-                    if (nm && expectedName == nm) {
-                        chosen = el;
-                        chosen->AddRef();
-                    }
-                    if (nm) SysFreeString(nm);
-                    el->Release();
-                }
-            }
-            if (!chosen && uiaIndex >= 0 && uiaIndex < len) arr->GetElement(uiaIndex, &chosen);
+            IUIAutomationElement *chosen = findMatchingElement(arr, expectedName, expectedDisplay, uiaIndex);
             if (chosen) {
                 RECT rc{};
                 bool hasRect = SUCCEEDED(chosen->get_CurrentBoundingRectangle(&rc)) && rc.right > rc.left && rc.bottom > rc.top;
@@ -851,24 +1175,32 @@ struct Engine {
     }
 
     void doInvokeItem(bool promoted, bool win10Classic, int uiaIndex, const wstring &expectedName,
-                      bool rightClick, int ax, int ay) {
+                      const wstring &expectedDisplay, bool rightClick, int ax, int ay) {
         if (!uia) return;
         if (win10Classic || !hasWin11XamlTray()) {
-            doActivateWin10Item(promoted, uiaIndex, expectedName, rightClick);
+            doActivateWin10Item(promoted, uiaIndex, expectedName, expectedDisplay, rightClick);
             return;
         }
-        if (rightClick) {
-            // Win11 XAML NotifyItemIcon exposes InvokePattern (left-click) only; open native overflow
-            // anchored at the same spot so the user gets full genuine right-click context menus.
+        if (rightClick && !promoted) {
+            // Overflow items live in Win11's overflow island; open native overflow anchored at the
+            // same spot so the user gets full genuine right-click context menus.
             doOpenOverflow(ax, ay);
             return;
         }
         HWND container = promoted ? FindWindowW(L"Shell_TrayWnd", nullptr)
                                   : FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
-        if (!container) return;
+        if (!container) {
+            if (!promoted) doOpenOverflow(ax, ay);
+            return;
+        }
+        bool dispatched = false;
         HWND bridge = findTrayBridge(container);
+        HWND targetWnd = bridge ? bridge : container;
         IUIAutomationElement *root = nullptr;
-        if (FAILED(uia->ElementFromHandle(bridge ? bridge : container, &root)) || !root) return;
+        if (FAILED(uia->ElementFromHandle(targetWnd, &root)) || !root) {
+            if (!promoted) doOpenOverflow(ax, ay);
+            return;
+        }
 
         IUIAutomationCondition *cond = nullptr;
         VARIANT v{};
@@ -879,31 +1211,31 @@ struct Engine {
 
         IUIAutomationElementArray *arr = nullptr;
         if (cond && SUCCEEDED(root->FindAll(TreeScope_Descendants, cond, &arr)) && arr) {
-            int len = 0;
-            arr->get_Length(&len);
-            IUIAutomationElement *chosen = nullptr;
-            if (!expectedName.empty()) {
-                for (int i = 0; i < len && !chosen; ++i) {
-                    IUIAutomationElement *el = nullptr;
-                    if (FAILED(arr->GetElement(i, &el)) || !el) continue;
-                    BSTR nm = nullptr;
-                    el->get_CurrentName(&nm);
-                    if (nm && expectedName == nm) {
-                        chosen = el;
-                        chosen->AddRef();
-                    }
-                    if (nm) SysFreeString(nm);
-                    el->Release();
-                }
-            }
-            if (!chosen && uiaIndex >= 0 && uiaIndex < len) {
-                arr->GetElement(uiaIndex, &chosen);
-            }
+            IUIAutomationElement *chosen = findMatchingElement(arr, expectedName, expectedDisplay, uiaIndex);
             if (chosen) {
-                IUIAutomationInvokePattern *inv = nullptr;
-                if (SUCCEEDED(chosen->GetCurrentPatternAs(UIA_InvokePatternId, IID_IUIAutomationInvokePattern, (void **)&inv)) && inv) {
-                    inv->Invoke();
-                    inv->Release();
+                if (rightClick) {
+                    // Promoted Win11 element on Shell_TrayWnd: dispatch right-click directly to the
+                    // promoted element's client coordinate on Shell_TrayWnd/bridge without opening
+                    // the unrelated overflow host.
+                    RECT rc{};
+                    if (SUCCEEDED(chosen->get_CurrentBoundingRectangle(&rc)) &&
+                        rc.right > rc.left && rc.bottom > rc.top) {
+                        POINT client{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
+                        RECT cr{};
+                        if (ScreenToClient(targetWnd, &client) && GetClientRect(targetWnd, &cr) &&
+                            PtInRect(&cr, client)) {
+                            LPARAM lp = MAKELPARAM(client.x, client.y);
+                            bool d1 = PostMessageW(targetWnd, WM_RBUTTONDOWN, MK_RBUTTON, lp) != FALSE;
+                            bool d2 = PostMessageW(targetWnd, WM_RBUTTONUP, 0, lp) != FALSE;
+                            dispatched = d1 && d2;
+                        }
+                    }
+                } else {
+                    IUIAutomationInvokePattern *inv = nullptr;
+                    if (SUCCEEDED(chosen->GetCurrentPatternAs(UIA_InvokePatternId, IID_IUIAutomationInvokePattern, (void **)&inv)) && inv) {
+                        dispatched = SUCCEEDED(inv->Invoke());
+                        inv->Release();
+                    }
                 }
                 chosen->Release();
             }
@@ -911,12 +1243,19 @@ struct Engine {
         }
         if (cond) cond->Release();
         root->Release();
+        if (!dispatched && !promoted) doOpenOverflow(ax, ay);
     }
 
     void loop() {
         HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         if (FAILED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER, IID_IUIAutomation, (void **)&uia))) {
             CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_IUIAutomation, (void **)&uia);
+        }
+        IUIAutomation2 *timed = nullptr;
+        if (uia && SUCCEEDED(uia->QueryInterface(__uuidof(IUIAutomation2), reinterpret_cast<void **>(&timed)))) {
+            timed->put_ConnectionTimeout(1500);
+            timed->put_TransactionTimeout(1500);
+            timed->Release();
         }
         instance = this;
         HWINEVENTHOOK hkShow = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, onWinEvent,
@@ -935,14 +1274,8 @@ struct Engine {
                 if (stopping) break;
                 switch (cmd.kind) {
                 case CmdKind::Scan:
-                    doScan(false);
+                    doScan();
                     break;
-                case CmdKind::HydrateAndScan: {
-                    bool didNeed = hasWin11XamlTray() && !FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
-                    if (didNeed) hydrateWin11OverflowOffscreen();
-                    doScan(didNeed);
-                    break;
-                }
                 case CmdKind::OpenOverflow:
                     doOpenOverflow(cmd.anchorX, cmd.anchorTopY);
                     break;
@@ -951,11 +1284,11 @@ struct Engine {
                     break;
                 case CmdKind::InvokeItem:
                     doInvokeItem(cmd.promoted, cmd.win10Classic, cmd.uiaIndex, cmd.expectedName,
-                                 false, cmd.anchorX, cmd.anchorTopY);
+                                 cmd.expectedDisplay, false, cmd.anchorX, cmd.anchorTopY);
                     break;
                 case CmdKind::RightClickItem:
                     doInvokeItem(cmd.promoted, cmd.win10Classic, cmd.uiaIndex, cmd.expectedName,
-                                 true, cmd.anchorX, cmd.anchorTopY);
+                                 cmd.expectedDisplay, true, cmd.anchorX, cmd.anchorTopY);
                     break;
                 default:
                     break;
@@ -963,12 +1296,18 @@ struct Engine {
             }
             if (stopping) break;
             Ticks t = now();
+            if (scanAfterOpen && t >= scanAfterOpen) {
+                scanAfterOpen = 0;
+                needRescan = true;
+            }
             if (needRescan || t >= nextPoll) {
                 needRescan = false;
                 doScan();
                 nextPoll = now() + 8000;
             }
-            Ticks waitMs = nextPoll > now() ? min<Ticks>(nextPoll - now(), 2000) : 0;
+            const Ticks next = scanAfterOpen ? min(nextPoll, scanAfterOpen) : nextPoll;
+            const Ticks cur = now();
+            Ticks waitMs = next > cur ? min<Ticks>(next - cur, 2000) : 0;
             MsgWaitForMultipleObjectsEx(1, &wake, DWORD(waitMs), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             MSG msg{};
             for (int i = 0; i < 64 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); ++i) {
@@ -979,6 +1318,13 @@ struct Engine {
         if (hkShow) UnhookWinEvent(hkShow);
         if (hkLoc) UnhookWinEvent(hkLoc);
         instance = nullptr;
+        // The snapshot owns GDI+ bitmaps. Release worker references before GdiplusShutdown.
+        cachedOverflow.clear();
+        cachedTray = nullptr;
+        cachedAt = scanAfterOpen = overflowVisibleSince = 0;
+        requestedOverflow.store(nullptr, std::memory_order_release);
+        anchorActive = false;
+        anchorUntilAtomic.store(0, std::memory_order_release);
         resolver.clear();
         if (uia) {
             uia->Release();
@@ -996,16 +1342,14 @@ struct Engine {
         SetEvent(wake);
     }
 
-    void requestScan(bool allowHydrate = false) {
-        push({allowHydrate ? CmdKind::HydrateAndScan : CmdKind::Scan});
-    }
+    void requestScan() { push({CmdKind::Scan}); }
     void openOverflow(int ax, int ay) { push({CmdKind::OpenOverflow, ax, ay}); }
     void closeOverflow() { push({CmdKind::CloseOverflow}); }
-    void invokeItem(const TrayItem &item) {
-        push({CmdKind::InvokeItem, 0, 0, item.promoted, item.win10Classic, item.uiaIndex, item.rawName});
+    void invokeItem(const TrayItem &item, int ax, int ay) {
+        push({CmdKind::InvokeItem, ax, ay, item.promoted, item.win10Classic, item.uiaIndex, item.rawName, item.name});
     }
     void rightClickItem(const TrayItem &item, int ax, int ay) {
-        push({CmdKind::RightClickItem, ax, ay, item.promoted, item.win10Classic, item.uiaIndex, item.rawName});
+        push({CmdKind::RightClickItem, ax, ay, item.promoted, item.win10Classic, item.uiaIndex, item.rawName, item.name});
     }
 
     std::unique_ptr<TraySnapshot> takeSnapshot() {
@@ -1014,31 +1358,62 @@ struct Engine {
     }
 
     bool start(HWND h) {
-        if (thread) return true;
-        target = h;
+        if (thread) {
+            if (WaitForSingleObject(thread, 0) == WAIT_OBJECT_0) {
+                CloseHandle(thread);
+                thread = nullptr;
+                threadId = 0;
+                if (wake) {
+                    CloseHandle(wake);
+                    wake = nullptr;
+                }
+            } else {
+                return !stopping.load();
+            }
+        }
+        trayShuttingDown.store(false, std::memory_order_release);
+        target.store(h, std::memory_order_release);
         stopping = false;
         wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!wake) return false;
         thread = CreateThread(nullptr, 0, [](void *ctx) -> DWORD {
             static_cast<Engine *>(ctx)->loop();
             return 0;
-        }, this, 0, nullptr);
+        }, this, 0, &threadId);
         if (!thread) {
             CloseHandle(wake);
             wake = nullptr;
+            threadId = 0;
         }
         return thread != nullptr;
     }
 
     void stop() {
-        if (!thread) return;
+        joinCloseThreads();
+        target.store(nullptr, std::memory_order_release);
+        if (!thread) {
+            overflowOpen = false;
+            anchorUntilAtomic.store(0, std::memory_order_release);
+            requestedOverflow.store(nullptr, std::memory_order_release);
+            std::lock_guard<std::mutex> g(lock);
+            queue.clear();
+            latest.reset();
+            return;
+        }
         stopping = true;
-        SetEvent(wake);
-        WaitForSingleObject(thread, 3000);
-        CloseHandle(thread);
-        CloseHandle(wake);
-        thread = wake = nullptr;
+        if (wake) SetEvent(wake);
+        if (threadId) PostThreadMessageW(threadId, WM_QUIT, 0, 0);
+        WaitForSingleObject(thread, INFINITE);
         overflowOpen = false;
+        anchorUntilAtomic.store(0, std::memory_order_release);
+        requestedOverflow.store(nullptr, std::memory_order_release);
+        CloseHandle(thread);
+        thread = nullptr;
+        threadId = 0;
+        if (wake) {
+            CloseHandle(wake);
+            wake = nullptr;
+        }
         std::lock_guard<std::mutex> g(lock);
         queue.clear();
         latest.reset();
@@ -1048,13 +1423,9 @@ struct Engine {
 inline Engine engine;
 inline vector<TrayItem> items;
 inline bool hasChevron = false;
+inline bool snapshotDeferred = false;
 
-inline void receiveSnapshot() {
-    auto snap = engine.takeSnapshot();
-    if (!snap) return;
-    items.swap(snap->items);
-    hasChevron = snap->hasChevron;
-}
+inline void receiveSnapshot();
 
 // Smoked-Obsidian Teto Desk Tray HUD geometry & pure GDI+ painter (testable offscreen + zero-leak).
 struct FlyoutMetrics {
@@ -1119,8 +1490,8 @@ inline void paintFlyout(C &c, const vector<TrayItem> &list, int w, int h, int ho
     int shown = min(total, FlyoutMetrics::MAX_SHOW);
     int hoveredItem = -1;
     if (shown == 0) {
-        c.tx(tr(L"Значки трея ещё не загружены", L"Tray icons are still loading"), 16.f, float(FlyoutMetrics::HEADER_H + 14), float(w - 32), 20.f, 12.5f, muted, 0, 1);
-        c.tx(tr(L"Нажмите «Меню трея» или откройте настройки", L"Choose Tray menu or open Settings"), 16.f, float(FlyoutMetrics::HEADER_H + 36), float(w - 32), 18.f, 11.f, dim, 0, 1);
+        c.tx(tr(L"Откройте «Меню трея» для загрузки значков", L"Open Tray menu to load icons"), 16.f, float(FlyoutMetrics::HEADER_H + 14), float(w - 32), 20.f, 12.5f, muted, 0, 1);
+        c.tx(tr(L"Список обновится автоматически", L"The list will refresh automatically"), 16.f, float(FlyoutMetrics::HEADER_H + 36), float(w - 32), 18.f, 11.f, dim, 0, 1);
     } else {
         float y0 = float(FlyoutMetrics::HEADER_H + 8);
         for (int i = 0; i < shown; ++i) {
@@ -1187,6 +1558,7 @@ struct FlyoutWindow {
 
     void paint() {
         if (!hwnd || !visible) return;
+        if (snapshotDeferred && btns.down < 0) receiveSnapshot();
         z = max(0.75f, ds);
         lw = FlyoutMetrics::width();
         lh = FlyoutMetrics::height(int(items.size()));
@@ -1210,6 +1582,8 @@ struct FlyoutWindow {
         }
         if (animating && t >= 0.998f) {
             animating = false;
+        }
+        if (!animating && !snapshotDeferred) {
             KillTimer(hwnd, 1);
         }
     }
@@ -1218,8 +1592,7 @@ struct FlyoutWindow {
         if (testing || closing) return;
         anchorX = ax;
         anchorTopY = ay;
-        engine.closeOverflow();
-        engine.requestScan(true);
+        engine.requestScan();
         if (!hwnd) {
             hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                                    L"TetoDesk.TrayFlyout.1", L"Teto Desk Tray", WS_POPUP,
@@ -1227,6 +1600,7 @@ struct FlyoutWindow {
         }
         if (!hwnd) return;
         btns = Buttons{};
+        if (snapshotDeferred) receiveSnapshot();
         visible = true;
         openAt = now();
         animating = !motion.instant;
@@ -1248,6 +1622,7 @@ struct FlyoutWindow {
             ShowWindow(hwnd, SW_HIDE);
         }
         surf.reset();
+        if (snapshotDeferred) receiveSnapshot();
         motion.dockNeedsPaint = true;
     }
 
@@ -1261,10 +1636,25 @@ struct FlyoutWindow {
             DestroyWindow(hwnd);
         }
         hwnd = nullptr;
+        if (snapshotDeferred) receiveSnapshot();
     }
 };
 
 inline FlyoutWindow flyout;
+
+inline void receiveSnapshot() {
+    if (flyout.btns.down >= 0) {
+        snapshotDeferred = true;
+        if (flyout.visible && flyout.hwnd && IsWindow(flyout.hwnd))
+            SetTimer(flyout.hwnd, 1, 16, nullptr);
+        return;
+    }
+    auto snap = engine.takeSnapshot();
+    snapshotDeferred = false;
+    if (!snap) return;
+    items.swap(snap->items);
+    hasChevron = snap->hasChevron;
+}
 
 // --- Custom Smoked-Obsidian Right-Click HUD Context Menu for Tray Items (`TetoDesk.TrayCtx.1`) ---
 inline bool isProtectedSystemProcess(const wstring &lowerBase) {
@@ -1282,42 +1672,98 @@ inline bool isProtectedSystemProcess(const wstring &lowerBase) {
 }
 
 inline wstring inferTrayProcBase(const TrayItem &item) {
-    if (!item.exePath.empty()) return TrayIconResolver::lowerCopy(baseName(item.exePath));
+    // Only trust item.exePath for process operations when it came from a verified identity source
+    // (exact NotifyIconSettings InitialTooltip, Win10 owner PID, or curated alias table).
+    if (item.verifiedExe && !item.exePath.empty())
+        return TrayIconResolver::lowerCopy(baseName(item.exePath));
     wstring ln = TrayIconResolver::lowerCopy(item.name);
-    wstring lr = TrayIconResolver::lowerCopy(item.rawName);
-    static const struct { const wchar_t *needle; const wchar_t *proc; } kAliases[] = {
-        {L"teto desk", L"tetodesk"},
-        {L"диспетчер задач", L"taskmgr"},
-        {L"task manager", L"taskmgr"},
-        {L"riot vanguard", L"vgtray"},
-        {L"wallpaper engine", L"wallpaper64"},
-        {L"telegram", L"telegram"},
-        {L"discord", L"discord"},
-        {L"steam", L"steam"},
-        {L"powertoys", L"powertoys"},
-        {L"translucenttb", L"translucenttb"},
-        {L"proxifier", L"proxifier"},
-        {L"overwolf", L"overwolf"},
-        {L"signalrgb", L"signalrgb"},
-        {L"chatgpt", L"chatgpt"},
-        {L"tg ws proxy", L"tgwsproxy_windows"},
-        {L"msi center", L"msi center"},
-        {L"nvidia", L"nvidia overlay"},
-        {L"happ", L"happ"},
-        {L"spotify", L"spotify"},
-        {L"obs", L"obs64"},
-        {L"onedrive", L"onedrive"},
-    };
-    for (auto &a : kAliases) {
-        if (ln.find(a.needle) != wstring::npos || lr.find(a.needle) != wstring::npos) return a.proc;
-    }
+    wstring lr = TrayIconResolver::lowerCopy(trimWs(item.rawName));
+    if (const wchar_t *aliasProc = TrayIconResolver::matchCuratedAlias(ln, lr))
+        return aliasProc;
     return {};
+}
+
+inline bool canKillTrayItem(const TrayItem &item, bool isSystem) {
+    if (isSystem || !item.verifiedExe || item.exePath.empty()) return false;
+    wstring bn = TrayIconResolver::lowerCopy(baseName(item.exePath));
+    return !bn.empty() && !isProtectedSystemProcess(bn);
+}
+
+inline wstring killTargetBasename(const TrayItem &item) {
+    if (item.exePath.empty()) return {};
+    const wchar_t *fname = PathFindFileNameW(item.exePath.c_str());
+    wstring out = fname ? wstring(fname) : wstring();
+    if (out.size() > 20) out = out.substr(0, 17) + L"…";
+    return out;
+}
+
+inline bool isSystemHelperWindowClass(const wchar_t *cls) {
+    if (!cls || !*cls) return true;
+    if (!wcsncmp(cls, L"TetoDesk.", 9)) return true;
+    static const wchar_t *kSkip[] = {
+        L"IME", L"Default IME", L"MSCTFIME UI", L"CicMarshalWndClass", L"CiceroUIWndFrame",
+        L"GDI+ Hook Window Class", L"OleMainThreadWndClass", L"OleDdeWndClass",
+        L"DDE Server Window", L"MS_WebcheckMonitor", L"tooltips_class32", L"SysShadow",
+        L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd",
+        L"TaskListThumbnailWnd", L"NarratorHelperWindow", L"ForegroundStaging",
+        L"EdgeUiInputTopWndClass", L"Auto-Suggest Dropdown", L"ComboLBox",
+        L"#32768", L"#32769"
+    };
+    for (auto *s : kSkip) {
+        if (!_wcsicmp(cls, s)) return true;
+    }
+    return false;
+}
+
+inline bool isClosableTrayWindow(HWND h, DWORD expectedPid, bool &isPrimaryOut) {
+    isPrimaryOut = false;
+    if (!h || !IsWindow(h) || h == GetShellWindow()) return false;
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(h, &pid) || pid != expectedPid) return false;
+    if (!IsWindowEnabled(h)) return false;
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return false;
+    wchar_t cls[128]{};
+    if (!GetClassNameW(h, cls, 128) || isSystemHelperWindowClass(cls)) return false;
+    if (HWND owner = GetWindow(h, GW_OWNER)) {
+        DWORD ownerPid = 0;
+        if (!GetWindowThreadProcessId(owner, &ownerPid) || ownerPid != expectedPid) return false;
+    }
+    LONG_PTR st = GetWindowLongPtrW(h, GWL_STYLE);
+    RECT r{};
+    GetWindowRect(h, &r);
+    int rw = r.right - r.left, rh = r.bottom - r.top;
+    bool visible = IsWindowVisible(h) != FALSE;
+    bool hasTitle = GetWindowTextLengthW(h) > 0;
+    bool hasFrame = (st & (WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0;
+    bool realSize = (rw >= 32 && rh >= 32);
+    isPrimaryOut = visible || hasFrame || (ex & WS_EX_APPWINDOW) != 0 || (hasTitle && realSize);
+    return isPrimaryOut || hasTitle || realSize;
 }
 
 inline vector<DWORD> findTrayPids(const TrayItem &item, bool &isSystemOut) {
     vector<DWORD> pids;
     isSystemOut = false;
-    wstring targetExe = TrayIconResolver::lowerCopy(item.exePath);
+    DWORD selfPid = GetCurrentProcessId();
+
+    if (item.ownerPid != 0 && item.ownerPid != selfPid) {
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, item.ownerPid);
+        if (hp) {
+            wstring ip = taskbar::imagePath(hp);
+            CloseHandle(hp);
+            wstring bn = TrayIconResolver::lowerCopy(baseName(ip));
+            if (!bn.empty() && isProtectedSystemProcess(bn)) {
+                isSystemOut = true;
+                return pids;
+            }
+            if (item.exePath.empty() || (!_wcsicmp(ip.c_str(), item.exePath.c_str()))) {
+                pids.push_back(item.ownerPid);
+                return pids;
+            }
+        }
+    }
+
+    wstring targetExe = item.verifiedExe ? TrayIconResolver::lowerCopy(item.exePath) : wstring{};
     wstring targetBase = inferTrayProcBase(item);
     if (targetBase.empty() && targetExe.empty()) {
         wstring ln = TrayIconResolver::lowerCopy(item.name);
@@ -1331,7 +1777,6 @@ inline vector<DWORD> findTrayPids(const TrayItem &item, bool &isSystemOut) {
         isSystemOut = true;
         return pids;
     }
-    DWORD selfPid = GetCurrentProcessId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return pids;
     PROCESSENTRY32W pe{};
@@ -1342,7 +1787,7 @@ inline vector<DWORD> findTrayPids(const TrayItem &item, bool &isSystemOut) {
             wstring bn = TrayIconResolver::lowerCopy(baseName(pe.szExeFile));
             bool matched = (!targetBase.empty() && bn == targetBase);
             if (matched && !targetExe.empty()) {
-                matched=false;
+                matched = false;
                 HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
                 if (hp) {
                     wstring ip = TrayIconResolver::lowerCopy(taskbar::imagePath(hp));
@@ -1359,46 +1804,81 @@ inline vector<DWORD> findTrayPids(const TrayItem &item, bool &isSystemOut) {
 
 constexpr UINT wmTrayCloseResult=WM_APP+114;
 inline void closeTrayAppAsync(const TrayItem &item, bool forceKill) {
-    if (testing) return;
+    if (testing || closing || trayShuttingDown.load(std::memory_order_acquire)) return;
     struct CloseJob { TrayItem item; bool forceKill; HWND owner; };
-    auto *job = new CloseJob{item, forceKill, mainWnd};
+    TrayItem safeItem = item;
+    // Never carry Gdiplus::Bitmap handles onto a background close thread (GdiplusShutdown race).
+    safeItem.icon.reset();
+    auto *job = new CloseJob{std::move(safeItem), forceKill, mainWnd};
+    std::lock_guard<std::mutex> g(closeThreadsLock);
+    reapCloseThreadsLocked();
+    if (trayShuttingDown.load(std::memory_order_acquire)) {
+        delete job;
+        return;
+    }
     HANDLE th = CreateThread(nullptr, 0, [](void *raw) -> DWORD {
         std::unique_ptr<CloseJob> j(static_cast<CloseJob *>(raw));
-        bool system=false, sent=false;
-        auto pids=findTrayPids(j->item,system);
+        if (trayShuttingDown.load(std::memory_order_acquire)) return 0;
+        bool system = false, sent = false;
+        auto pids = findTrayPids(j->item, system);
         if (!system && !pids.empty() && !j->forceKill) {
-            // "Close" must leave save dialogs, user cancellation and tray preferences intact.
-            struct Targets {const vector<DWORD> &ids; bool sent=false;} targets{pids};
-            EnumWindows([](HWND h,LPARAM lp)->BOOL {
-                auto &ctx=*reinterpret_cast<Targets*>(lp);
-                DWORD pid=0;
-                GetWindowThreadProcessId(h,&pid);
-                if (std::find(ctx.ids.begin(),ctx.ids.end(),pid)==ctx.ids.end()) return TRUE;
-                AppWindow win;
-                if(taskbar::taskWindow(h,win) && win.ownerPid==pid &&
-                   taskbar::requestClose(win)==taskbar::CloseResult::Posted)ctx.sent=true;
+            // Soft close: handle both visible and tray-hidden top-level main/owned windows of verified PIDs,
+            // skipping IME/tool/broadcast system windows while leaving save dialogs intact.
+            struct Targets {
+                const vector<DWORD> &ids;
+                vector<HWND> primary;
+                vector<HWND> fallback;
+            } targets{pids};
+            EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+                if (trayShuttingDown.load(std::memory_order_acquire)) return FALSE;
+                auto &ctx = *reinterpret_cast<Targets *>(lp);
+                DWORD pid = 0;
+                GetWindowThreadProcessId(h, &pid);
+                if (std::find(ctx.ids.begin(), ctx.ids.end(), pid) == ctx.ids.end()) return TRUE;
+                bool isPrimary = false;
+                if (isClosableTrayWindow(h, pid, isPrimary)) {
+                    if (isPrimary) ctx.primary.push_back(h);
+                    else ctx.fallback.push_back(h);
+                }
                 return TRUE;
-            },LPARAM(&targets));
-            sent=targets.sent;
-        } else if (!system && j->forceKill && !j->item.exePath.empty()) {
-            // Explicit End task only, after confirmation. Recheck the path on the same handle.
-            for(DWORD pid:pids) {
-                HANDLE hp=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_TERMINATE,FALSE,pid);
-                if(!hp)continue;
-                if(!_wcsicmp(taskbar::imagePath(hp).c_str(),j->item.exePath.c_str()))
-                    sent |= TerminateProcess(hp,0)!=FALSE;
+            }, LPARAM(&targets));
+            const auto &list = !targets.primary.empty() ? targets.primary : targets.fallback;
+            for (HWND h : list) {
+                if (trayShuttingDown.load(std::memory_order_acquire)) break;
+                DWORD pid = 0;
+                if (GetWindowThreadProcessId(h, &pid) &&
+                    std::find(pids.begin(), pids.end(), pid) != pids.end() &&
+                    IsWindowEnabled(h)) {
+                    if (PostMessageW(h, WM_CLOSE, 0, 0)) sent = true;
+                }
+            }
+        } else if (!system && j->forceKill && canKillTrayItem(j->item, system)) {
+            // Explicit End task only for verified executables, after confirmation. Recheck path on same handle.
+            for (DWORD pid : pids) {
+                if (trayShuttingDown.load(std::memory_order_acquire)) break;
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+                if (!hp) continue;
+                if (!_wcsicmp(taskbar::imagePath(hp).c_str(), j->item.exePath.c_str()))
+                    sent |= TerminateProcess(hp, 0) != FALSE;
                 CloseHandle(hp);
             }
         }
-        PostMessageW(j->owner,wmTrayCloseResult,sent,0);
+        if (!trayShuttingDown.load(std::memory_order_acquire) && j->owner && IsWindow(j->owner)) {
+            PostMessageW(j->owner, wmTrayCloseResult, sent, 0);
+        }
         return 0;
     }, job, 0, nullptr);
-    if (th) CloseHandle(th);
-    else {delete job;PostMessageW(mainWnd,wmTrayCloseResult,0,0);}
+    if (th) {
+        closeThreads.push_back(th);
+    } else {
+        delete job;
+        if (!trayShuttingDown.load(std::memory_order_acquire) && mainWnd && IsWindow(mainWnd))
+            PostMessageW(mainWnd, wmTrayCloseResult, 0, 0);
+    }
 }
 
 struct ContextMenuMetrics {
-    static constexpr int W = 248;
+    static constexpr int W = 268;
     static constexpr int PAD = 10;
     static constexpr int HEADER_H = 44;
     static constexpr int ROW_H = 34;
@@ -1480,8 +1960,12 @@ inline void paintContextMenu(C &c, const TrayItem &item, bool isTeto, bool canCl
         drawRow(A_TRAY_CTX_NATIVE, 0xe712, tr(L"Меню приложения (Win)", L"Windows app menu"));
         drawSep();
         drawRow(A_TRAY_CTX_CLOSE, 0xe8bb, tr(L"Закрыть приложение", L"Close app"), true, !canClose || isSystem);
-        if (canClose && !isSystem && !item.exePath.empty()) {
-            drawRow(A_TRAY_CTX_KILL, 0xe7e8, tr(L"Завершить процесс", L"End task"), true);
+        if (canClose && canKillTrayItem(item, isSystem)) {
+            wstring exeLabel = killTargetBasename(item);
+            wstring killTxt = exeLabel.empty()
+                                  ? wstring(tr(L"Завершить процесс", L"End task"))
+                                  : (wstring(tr(L"Завершить ", L"End ")) + exeLabel);
+            drawRow(A_TRAY_CTX_KILL, 0xe7e8, killTxt, true);
         }
     }
     c.alpha = prevA;
@@ -1513,7 +1997,7 @@ struct ContextMenuWindow {
         if (!hwnd || !visible) return;
         z = max(0.75f, ds);
         lw = ContextMenuMetrics::W;
-        lh = ContextMenuMetrics::height(isTeto, canClose && !item.exePath.empty(), isSystem);
+        lh = ContextMenuMetrics::height(isTeto, canClose && canKillTrayItem(item, isSystem), isSystem);
         int pw = int(ceilf(lw * z)), ph = int(ceilf(lh * z));
         HMONITOR mon = MonitorFromPoint(POINT{screenX, screenY}, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO mi{sizeof(mi)};
@@ -1590,6 +2074,7 @@ struct ContextMenuWindow {
     }
 
     void destroy() {
+        item = {};
         visible = false;
         animating = false;
         btns = Buttons{};

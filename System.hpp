@@ -133,11 +133,42 @@ enum Action {
     A_REMOVE_WALLPAPER,
     A_LIBRARY, A_LIBRARY_BACK, A_LIBRARY_NEXT,
     A_LIBRARY_ITEM = 700, // Eight reusable cards. Item IDs never depend on library length.
+    // Notes widget copy & full expand actions (free block 760..779).
+    A_COPY_TASK = 760,     // 760..767
+    A_EXPAND_TASK = 770,   // 770..777
+    A_COLLAPSE_TASK = 778,
+    // Music wallpaper overlay layout editor (explicit free block below A_MARK, outside A_SPEED..A_OPACITY).
+    A_MUSIC_EDIT = 780,
+    A_MUSIC_SIZE = 781,
+    A_MUSIC_OPACITY = 782,
+    A_MUSIC_MOCKUP = 783,
+    A_MUSIC_CENTER = 784,
+    A_MUSIC_DESK_MOVE = 785,
+    A_MUSIC_RESET = 786,
+    A_MUSIC_CANCEL = 787,
+    A_MUSIC_DONE = 788,
+    A_MUSIC_ALIGN = 790, // 790..798 (3x3 position grid)
+    // Calendar animated day-notes drawer (free block 800..849).
+    A_CAL_BACK = 800,
+    A_CAL_ADD = 801,
+    A_CAL_PAGE = 802,
+    A_CAL_NOTE_BACK = 803,
+    A_CAL_EXPAND = 810, // 810..817
+    A_CAL_COPY = 820,   // 820..827
+    A_CAL_EDIT = 830,   // 830..837
+    A_CAL_DEL = 840,    // 840..847
+    // Resizable Dock controls (850..859) & Custom Dock Overflow HUD (860..979).
+    A_DOCK_SIZE = 850,
+    A_DOCK_SIZE_85 = 851,
+    A_DOCK_SIZE_100 = 852,
+    A_DOCK_SIZE_120 = 853,
+    A_OV_APP = 860,     // 860..919 (up to 60 overflow apps)
+    A_OV_CLOSE = 920,   // 920..979 (hover close button per overflow app)
     A_MARK = 1000 // A_MARK + position in seconds, independent of sort order
 };
 
 bool sliderId(int id) {
-    return id >= A_SPEED && id <= A_VOLUME;
+    return (id >= A_SPEED && id <= A_VOLUME) || id == A_MUSIC_SIZE || id == A_MUSIC_OPACITY || id == A_DOCK_SIZE;
 }
 
 struct LoadMeter {
@@ -145,6 +176,7 @@ struct LoadMeter {
     float ours = 0, priv = 0, total = 0;
     LL idle = 0, sum = 0;
     void read() {
+        diagnostics::Scope trace(diagnostics::Phase::SystemPoll);
         FILETIME i, k, u;
         auto l = [](FILETIME f) { return (LL(f.dwHighDateTime) << 32) + f.dwLowDateTime; };
         bool measuredCpu = false;
@@ -193,7 +225,7 @@ wstring hklLangName(HKL hkl) {
         for (wchar_t *q = buf; *q; ++q) *q = towupper(*q);
         return buf;
     }
-    return L"RU";
+    return L"??";
 }
 wstring keyboardLang() {
     HWND fg = GetForegroundWindow();
@@ -225,9 +257,9 @@ wstring baseName(wstring path) {
 #include "SysTray.hpp"
 
 void defaults() {
-    wchar_t windows[MAX_PATH];
-    GetWindowsDirectoryW(windows, MAX_PATH);
-    wstring root = windows;
+    wchar_t windows[MAX_PATH]{};
+    UINT winLen = GetWindowsDirectoryW(windows, MAX_PATH);
+    wstring root = (winLen > 0 && winLen < MAX_PATH) ? wstring(windows, winLen) : L"C:\\Windows";
     p.pins = {root + L"\\explorer.exe", root + L"\\System32\\notepad.exe", root + L"\\System32\\calc.exe"};
     if (PathFileExistsW((root + L"\\System32\\mspaint.exe").c_str()))
         p.pins.push_back(root + L"\\System32\\mspaint.exe");
@@ -295,35 +327,54 @@ struct Weather {
 };
 Weather weather;
 Ticks weatherDue = 0;
-bool fetching = false;
+std::atomic<bool> fetching{false};
+std::mutex weatherMtx;
+HANDLE weatherThread = nullptr;
+std::atomic<bool> weatherCancel{false};
+
 string httpText(const wchar_t *host, const wstring &path) {
+    if (weatherCancel.load()) return {};
+    struct HttpHandle {
+        HINTERNET value;
+        ~HttpHandle() { if (value) WinHttpCloseHandle(value); }
+    };
     string text;
-    auto h = WinHttpOpen(L"TetoDesk/2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-                         WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!h) return {};
-    WinHttpSetTimeouts(h, 4000, 4000, 5000, 6000);
-    auto co = WinHttpConnect(h, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (co) {
-        auto req = WinHttpOpenRequest(co, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                      WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        if (req) {
-            if (WinHttpSendRequest(req, nullptr, 0, nullptr, 0, 0, 0) &&
-                WinHttpReceiveResponse(req, nullptr)) {
-                DWORD status = 0, n = sizeof(status);
-                WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr,
-                                    &status, &n, nullptr);
-                if (status == 200) {
-                    char a[4096];
-                    while (text.size() < 131072 && WinHttpReadData(req, a, sizeof(a), &n) && n)
-                        text.append(a, n);
+    HttpHandle session{WinHttpOpen(L"TetoDesk/2.4.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
+    if (!session.value || !WinHttpSetTimeouts(session.value, 3000, 4000, 4000, 5000)) return {};
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    if (!WinHttpSetOption(session.value, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir))) return {};
+    HttpHandle connection{WinHttpConnect(session.value, host, INTERNET_DEFAULT_HTTPS_PORT, 0)};
+    if (!connection.value || weatherCancel.load()) return {};
+    HttpHandle request{WinHttpOpenRequest(connection.value, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                          WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
+    HINTERNET req = request.value;
+    if (!req || weatherCancel.load()) return {};
+    if (WinHttpSendRequest(req, nullptr, 0, nullptr, 0, 0, 0) && !weatherCancel.load() &&
+        WinHttpReceiveResponse(req, nullptr)) {
+        DWORD status = 0, n = sizeof(status);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr,
+                            &status, &n, nullptr);
+        if (status == 200) {
+            char a[4096];
+            bool readOk = true;
+            while (!weatherCancel.load()) {
+                DWORD got = 0;
+                if (!WinHttpReadData(req, a, sizeof(a), &got)) {
+                    readOk = false;
+                    break;
                 }
+                if (got == 0) break;
+                if (text.size() + got > 131072) {
+                    readOk = false;
+                    break;
+                }
+                text.append(a, got);
             }
-            WinHttpCloseHandle(req);
+            if (!readOk) text.clear();
         }
-        WinHttpCloseHandle(co);
     }
-    WinHttpCloseHandle(h);
-    return text;
+    return weatherCancel.load() ? string{} : text;
 }
 string field(const string &s, const string &key, size_t start = 0) {
     auto ix = s.find("\"" + key + "\"", start);
@@ -335,9 +386,36 @@ string field(const string &s, const string &key, size_t start = 0) {
     auto end = s.find_first_not_of("-.0123456789", ix);
     return s.substr(ix, end - ix);
 }
+void stopWeather() {
+    weatherCancel.store(true);
+    HANDLE th = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(weatherMtx);
+        th = std::exchange(weatherThread, nullptr);
+    }
+    if (th) {
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+    }
+    fetching.store(false);
+}
 void askWeather() {
-    if (fetching || p.city.empty() || testing || now() < weatherDue) return;
-    fetching = true;
+    if (fetching.load() || p.city.empty() || testing || now() < weatherDue ||
+        weatherCancel.load() || closing)
+        return;
+    HANDLE prev = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(weatherMtx);
+        if (weatherCancel.load() || closing) return;
+        prev = std::exchange(weatherThread, nullptr);
+    }
+    if (prev) {
+        WaitForSingleObject(prev, INFINITE);
+        CloseHandle(prev);
+    }
+    auto payload = std::make_unique<Weather>(Weather{p.city});
+    std::lock_guard<std::mutex> lk(weatherMtx);
+    if (weatherCancel.load() || closing || fetching.exchange(true)) return;
     weather.brief = tr(L"Обновление…", L"Updating…");
     auto h = CreateThread(
         nullptr, 0,
@@ -348,9 +426,13 @@ void askWeather() {
                 city += fmt(L"%%%02X", int(a));
             auto geo =
                 httpText(L"geocoding-api.open-meteo.com", tr(L"/v1/search?count=1&language=ru&name=", L"/v1/search?count=1&language=en&name=") + city);
+            if (weatherCancel.load() || closing) {
+                fetching.store(false);
+                return 0;
+            }
             auto lat = field(geo, "latitude"), lon = field(geo, "longitude");
             m->brief = geo.empty() ? tr(L"Нет связи", L"Offline") : tr(L"Город не найден", L"City not found");
-            if (!lat.empty() && !lon.empty()) {
+            if (!lat.empty() && !lon.empty() && !weatherCancel.load() && !closing) {
                 string j =
                     httpText(L"api.open-meteo.com", L"/v1/forecast?latitude=" + utf16(lat) + L"&longitude=" +
                                                         utf16(lon) + L"&current=temperature_2m,weather_code");
@@ -369,14 +451,21 @@ void askWeather() {
                                                                             : tr(L"Дождь", L"Rain");
                 }
             }
-            if (PostMessageW(mainWnd, wmWeather, 0, (LPARAM)m.get())) m.release();
+            if (!weatherCancel.load() && !closing && mainWnd &&
+                PostMessageW(mainWnd, wmWeather, 0, (LPARAM)m.get())) {
+                m.release();
+            } else {
+                fetching.store(false);
+            }
             return 0;
         },
-        new Weather{p.city}, 0, nullptr);
-    if (h)
-        CloseHandle(h);
-    else
-        fetching = false;
+        payload.get(), 0, nullptr);
+    if (h) {
+        payload.release();
+        weatherThread = h;
+    } else {
+        fetching.store(false);
+    }
 }
 
 void seekbar(C &c, int id, float x, float y, float w, float progress, bool wave = false) {

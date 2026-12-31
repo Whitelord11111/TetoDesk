@@ -33,14 +33,21 @@ jobs:
 
       - name: Build test binary
         shell: pwsh
-        run: .\Build.ps1 -TestBuild -Out TetoDesk.test.exe
+        run: |
+          New-Item -ItemType Directory -Path build/QA/run -Force | Out-Null
+          .\Build.ps1 -TestBuild -Out build/QA/run/TetoDesk.test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = (Resolve-Path build/QA/run/TetoDesk.test.exe).Path
+          $qa = Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -ArgumentList '--offline' -WindowStyle Hidden -Wait -PassThru
+          if (Test-Path build/QA/offline.txt) { Get-Content build/QA/offline.txt }
+          exit $qa.ExitCode
 
       - name: Package release archive
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { 'dev' }
           $zipName = "TetoDesk-$tag-win64.zip"
-          Compress-Archive -Path "TetoDesk.exe", "README.md", "LICENSE" -DestinationPath $zipName -Force
+          Compress-Archive -Path "TetoDesk.exe", "README.md", "README.en.md", "CHANGELOG.md", "LICENSE" -DestinationPath $zipName -Force
           $exeHash = (Get-FileHash -Algorithm SHA256 -Path "TetoDesk.exe").Hash
           $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipName).Hash
           @(

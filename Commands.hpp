@@ -1,6 +1,6 @@
 #pragma once
 namespace commands {
-constexpr int closeId=650, ignoreId=651, first=660, rows=8, fps30=675;
+constexpr int closeId=650, ignoreId=651, first=660, rows=8, fps30=675, fps60=676, fps90=677, fps120=678, fps200=679, fpsAuto=680, panelDiagnostics=681;
 struct Entry {int id; wstring label; int icon; int wallpaper=-1;};
 inline bool visible=false;
 inline int cursor=0;
@@ -35,6 +35,7 @@ void filter(){
     add(A_SAFE,recovery::safe?L"Вернуть рабочий стол":L"Безопасный запуск",recovery::safe?L"Restore desktop":L"Safe mode",0xe72e);
     add(A_PAUSE,paused?L"Возобновить анимацию":L"Приостановить анимацию",paused?L"Resume animation":L"Pause animation",paused?0xe768:0xe769,L"пауза обои фон wallpaper effects");
     add(A_OVERLAYS,L"Эффект поверх обоев",L"Wallpaper overlay",0xe790,L"анимация animation");
+    add(A_MUSIC_EDIT,L"Настроить музыкальную сцену на столе",L"Music scene desktop layout",0xe7c2,L"музыка сатурн размер прозрачность положение music saturn size opacity position");
     add(A_GRID,L"Магнитная сетка виджетов",L"Snap widgets to grid",0xe80a,L"выравнивание привязка");
     add(A_ALIGN_WIDGETS,L"Выровнять края виджетов",L"Align widget edges",0xe80a,L"привязка сетка стыки align snap");
     add(A_FLOAT,L"Форма острова",L"Island shape",0xe91b,L"чёлка плавающий floating notch");
@@ -43,8 +44,18 @@ void filter(){
     add(A_SCREEN,L"Выбрать монитор",L"Select display",0xe7f4,L"экран monitor");
     add(A_MUTE,L"Включить или выключить звук",L"Toggle mute",0xe74f);
     add(A_ECO,L"Экономия ресурсов",L"Power saving",0xe945,L"эко eco производительность");
+    add(panelDiagnostics,
+        p.panelDiagnostics ? L"Выключить журнал панелей" : L"Включить журнал панелей",
+        p.panelDiagnostics ? L"Disable panel diagnostics" : L"Enable panel diagnostics",
+        0xe9d9,L"диагностика дока лог dock debug log");
+    add(fpsAuto,L"Частота кадров по монитору",L"Match display refresh rate",0xe9d9,L"авто auto fps гц hz 144 165 200 240");
+    add(fps200,L"Установить 200 FPS",L"Set 200 FPS",0xe9d9,L"кадры частота");
     add(fps30,L"Установить 30 FPS",L"Set 30 FPS",0xe9d9,L"кадры частота");
+    add(fps60,L"Установить 60 FPS",L"Set 60 FPS",0xe9d9,L"кадры частота");
+    add(fps90,L"Установить 90 FPS",L"Set 90 FPS",0xe9d9,L"кадры частота");
+    add(fps120,L"Установить 120 FPS",L"Set 120 FPS",0xe9d9,L"кадры частота");
     add(A_AUTOHIDE,L"Автоскрытие дока",L"Auto-hide dock",0xe8a9);
+    add(A_DOCK_SIZE_100,L"Сбросить размер дока на 100%",L"Reset dock size to 100%",0xe8a9,L"размер дока масштаб dock size scale");
     add(A_IMPORT,L"Добавить свои обои",L"Add wallpapers",0xe8b9,L"фото видео video import выбрать");
     add(A_LIBRARY,L"Мои обои",L"My wallpapers",0xe80a,L"библиотека коллекция gallery library");
     if (!p.custom.empty()) add(A_REMOVE_WALLPAPER,L"Удалить свои обои",L"Remove custom wallpaper",0xe74d,

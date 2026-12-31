@@ -7,16 +7,26 @@ struct Screen {
     wstring key;
     float scale=1;
     bool primary=false;
+    int refreshHz=60;
 };
 inline vector<Screen> screens;
 inline Screen active;
 inline bool stale=true;
+inline int targetFps(int setting, int refreshHz) {
+    if (setting == 0) return refreshHz >= 15 ? min(refreshHz, 240) : 60;
+    return clamp(setting, 15, 240);
+}
+inline int fps() { return targetFps(p.fps, active.refreshHz); }
 inline Screen info(HMONITOR h, bool identify=false) {
     MONITORINFOEXW mi{};
     mi.cbSize=sizeof(mi);
     if(!GetMonitorInfoW(h,&mi)) return {};
     Screen s{h,mi.rcMonitor,mi.rcWork,mi.szDevice,1.f,(mi.dwFlags&MONITORINFOF_PRIMARY)!=0};
     if(identify) {
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+            s.refreshHz = int(mode.dmDisplayFrequency);
         DISPLAY_DEVICEW d{sizeof(d)};
         if(EnumDisplayDevicesW(mi.szDevice,0,&d,EDD_GET_DEVICE_INTERFACE_NAME) && *d.DeviceID)
             s.key=d.DeviceID;

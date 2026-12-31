@@ -13,6 +13,8 @@ inline Data data;
 inline HWND window=nullptr;
 inline bool network=false;
 inline int offset=0,focus=0,drag=-1;
+inline unsigned deferredSnapshot=0;
+inline int wheelRemainder=0, wheelRow=-1;
 inline Buttons buttons;
 inline float scale=1;
 inline Surface buffer;
@@ -207,7 +209,11 @@ void draw(C &c){
         if(maxOffset())pager(117);
         for(int i=0;i<min(3,count()-offset);i++){
             int y=154+40*i;
-            c.box(18,y,368,36,9,surfRaised,edge);
+            if (light) {
+                c.day = false;
+                c.box(18, y, 368, 36, 9, 0xffe6e9f1, 0xffcbd1de);
+                c.day = true;
+            } else c.box(18, y, 368, 36, 9, surfRaised, edge);
             c.ic(0xe968,39,y+18,14,online?mix(muted,ac,0.45f):muted);
             c.tx(data.names[offset+i],58,y,312,36,14,fg,1);
         }
@@ -399,6 +405,7 @@ void open(bool net){
     if(!window)return;
 
     network=net;offset=focus=0;drag=-1;buttons={};data={};
+    deferredSnapshot=0;wheelRemainder=0;wheelRow=-1;
     for(int i=0;i<=perPage;i++)rowVolInit[i]=false;
     mixKnob=p.appMix?1.f:0.f;
     closingAnim=false;
@@ -510,7 +517,13 @@ LRESULT CALLBACK proc(HWND h,UINT m,WPARAM wp,LPARAM lp){
         if(drag<0 && buttons.down<0)send(Op::Refresh,0,0,false,true);
         return 0;
     case ready:
-        if(openVisible && !closingAnim && drag<0 && buttons.down<0 && service.receive(data,unsigned(wp))){
+        if (!openVisible || closingAnim) return 0;
+        if (drag >= 0 || buttons.down >= 0) {
+            deferredSnapshot = unsigned(wp);
+            return 0;
+        }
+        deferredSnapshot = 0;
+        if (service.receive(data, unsigned(wp))) {
             offset=min(offset,maxOffset());
             if(!channel(focus))focus=0;
             syncRowDisplay(false);
@@ -562,10 +575,34 @@ LRESULT CALLBACK proc(HWND h,UINT m,WPARAM wp,LPARAM lp){
         if(held>=0)send(Op::Level,held,percentage(x),true);
         else if(id>=0 && id==buttons.detect(x,y))activate(id);
         else presentFrame();
+        if (deferredSnapshot) PostMessageW(h, ready, std::exchange(deferredSnapshot, 0u), 0);
         return 0;
     }
-    case WM_CAPTURECHANGED:drag=-1;buttons.down=-1;if(openVisible)presentFrame();return 0;
-    case WM_MOUSEWHEEL:if(drag<0 && !closingAnim)pageBy(GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1);return 0;
+    case WM_CAPTURECHANGED:
+        drag = -1;
+        buttons.down = -1;
+        if (openVisible) {
+            presentFrame();
+            if (deferredSnapshot) PostMessageW(h, ready, std::exchange(deferredSnapshot, 0u), 0);
+        }
+        return 0;
+    case WM_MOUSEWHEEL: {
+        if (drag >= 0 || closingAnim) return 0;
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(h, &pt);
+        int hit = buttons.detect(pt.x / scale, pt.y / scale);
+        int row = !network && hit >= slider && hit <= slider + perPage ? hit - slider : -1;
+        if (row != wheelRow) wheelRemainder = 0;
+        wheelRow = row;
+        wheelRemainder += GET_WHEEL_DELTA_WPARAM(wp);
+        int delta = wheelRemainder / WHEEL_DELTA;
+        wheelRemainder %= WHEEL_DELTA;
+        if (delta) {
+            if (auto *app = row >= 0 ? channel(row) : nullptr) send(Op::Level, row, app->volume + delta * 2, true);
+            else pageBy(-delta);
+        }
+        return 0;
+    }
     case WM_KEYDOWN:
         if(wp==VK_ESCAPE){dismiss();return 0;}
         if(drag>=0 || closingAnim)return 0;

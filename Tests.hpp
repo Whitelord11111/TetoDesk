@@ -1,3 +1,4 @@
+#include <commctrl.h>
 #pragma once
 #include "Events.hpp"
 // Built only with -TestBuild. No personal preferences, power actions or autostart changes.
@@ -362,6 +363,7 @@ void sysTrayLogic() {
     int liveOv = systray::engine.overflowItemCount.load();
     systray::engine.stop();
     systray::items.clear();
+    check(systray::engine.cachedOverflow.empty(), "tray releases cached icons before GDI+ shutdown");
     logTest("live Win11 SysTray UIA scan: chevron=%d items=%d (promoted=%d overflow=%d) trayVis=%d->%d",
             int(liveCh), liveCount, liveProm, liveOv, int(trayVisBefore), int(trayVisAfter));
     check(started && (!trayWnd || (scanned && (liveCh || liveCount > 0))) && trayVisBefore == trayVisAfter,
@@ -843,7 +845,7 @@ void logPerf(const char *label, int ms) {
             label, load.ours, load.priv,
             (sum(c) + sum(d) - before) * 1.e-4 / (now() - s) * 100 / info.dwNumberOfProcessors,
             (sum(c) + sum(d) - before) * .0000001, now() - s, GetGuiResources(GetCurrentProcess(), 0),
-            GetGuiResources(GetCurrentProcess(), 1), bool(sound.cap), bool(mediaOk), song.connected,
+            GetGuiResources(GetCurrentProcess(), 1), bool(sound.captureReady), bool(mediaOk), song.connected,
             deskCovered);
     logTest("metadata: nonempty %d, art %d, duration %d, GDI total %d", !song.title.empty(), bool(cover),
             song.duration > 0, int(GetGuiResources(GetCurrentProcess(), 0)));
@@ -886,14 +888,17 @@ bool flushMusic() {
 
 namespace fakeSpotify {
 const wstring id = L"2up3OPMp9Tb4dAKM2erWXQ", other = L"7a3LWj5xSFhFRYmztS8wgK";
-int reads, writes;
-bool switchId, fail;
+int reads, writes, refreshes;
+bool switchId, fail, rejectNextWrite;
 wstring verb, target;
 spotify::Reply reply(const wstring &method, const wstring &path, const wstring &token, const string &body) {
     if (fail) return {};
     if (method == L"POST" && path == L"/api/token" && token.empty() &&
-        body.find("refresh_token=test%2B%2F%3D") != string::npos)
+        (body.find("refresh_token=test%2B%2F%3D") != string::npos ||
+         body.find("refresh_token=rotated") != string::npos)) {
+        ++refreshes;
         return {200, R"({"access_token":"mock","expires_in":3600,"refresh_token":"rotated"})"};
+    }
     if (token != L"mock") return {401};
     if (method == L"GET" && path == L"/v1/me/player/currently-playing") {
         ++reads;
@@ -903,6 +908,7 @@ spotify::Reply reply(const wstring &method, const wstring &path, const wstring &
                      R"(","type":"track","is_local":false,"name":"Лунный свет","duration_ms":240000,)"
                      R"("artists":[{"id":"also-wrong","name":"朝の音"}]}})"};
     }
+    if (std::exchange(rejectNextWrite, false)) return {401};
     ++writes;
     verb = method;
     target = path;
@@ -928,6 +934,11 @@ void test(const wstring &dir) {
     r = spotify::sync(t, false, cfg, reply, yes, yes);
     check(r.id == id && writes == 2 && verb == L"DELETE" && target == L"/v1/me/tracks?ids=" + id,
           "Spotify confirmed ID and legacy DELETE (mock)");
+    int beforeRefresh = refreshes;
+    rejectNextWrite = true;
+    r = spotify::sync(t, true, cfg, reply, yes, yes);
+    check(r.id == id && writes == 3 && refreshes == beforeRefresh + 1,
+          "Spotify refreshes an expired authorization and retries a verified write once");
     writes = reads = 0;
     t.trackId.clear();
     switchId = true;
@@ -986,9 +997,16 @@ void musicLogic() {
              bytes.find(utf8(L"\tЛунный свет\t朝の音\t" + snap.sourceAumid + L"\t" + snap.trackId)) != string::npos;
     }
     check(ok, "UTF-8 favorites.tsv and bookmarks.tsv round trip on file worker");
+    music::Index recoveredIndex;
+    check(recoveredIndex.parse("wrong\trow\n" + local.index.tsv(false), false) &&
+          recoveredIndex.parse("bad\ttext\n" + local.index.tsv(true), true) &&
+          recoveredIndex.liked(original) && !recoveredIndex.marks(snap.key).empty(),
+          "corrupt TSV lines preserve valid favorites and bookmarks");
     auto file = local.root + L"\\playlist.m3u";
     music::exportPlaylist(file);
-    check(flushMusic() && music::readFile(file, bytes) && bytes.find("#EXTM3U") == 0 &&
+    int resolvedCount = 0;
+    bool bom = local.index.playlist(resolvedCount).compare(0, 3, "\xef\xbb\xbf") == 0;
+    check(bom && resolvedCount > 0 && flushMusic() && music::readFile(file, bytes) && bytes.find("#EXTM3U") == 0 &&
           bytes.find(utf8(L"spotify:track:" + snap.trackId)) != string::npos, "M3U verified URI export");
     auto variant = original;
     trackMetadata(variant, L"Player.exe", L" ЛУННЫЙ   СВЕТ ", L"朝の音");
@@ -1575,7 +1593,7 @@ int tests(wstring mode) {
         click(A_SELECT + 2);
         check(choice == 2, "theme picker");
         click(A_STEP);
-        check(choice == 0, "theme wrap");
+        check(choice == (3 % BUILTIN_BG), "theme next");
         click(A_TAB + 1);
         click(A_EFFECT + 2);
         check(p.effect == 2, "snow");
@@ -1586,7 +1604,7 @@ int tests(wstring mode) {
         click(A_TAB + 3);
         click(A_HOVER);
         click(A_PIXEL);
-        check(!p.hover && !p.pixel, "dock settings");
+        check(!p.hover && p.pixel, "dock settings");
         click(A_OSD);
         bool mutedOsd = !p.osd;
         click(A_OSD);
@@ -1702,22 +1720,27 @@ int tests(wstring mode) {
                                       L"{857309dc-3fbf-4e7d-986f-ef3b1a07a964}");
         auto lock =
             rt::factory(L"Windows.System.UserProfile.LockScreen", L"{3ee9d3ad-b607-40ae-b426-7631d9821269}");
-        rt::Hstr file(exe.substr(0, exe.rfind(L'\\')) + L"\\Art\\Dawn.png");
+        wchar_t fixturePath[MAX_PATH]{};
+        wstring fixtureArt = qa + L"WinRT-fixture.png";
+        bool fixtureReady = writeData(fixtureArt, resource(101)) &&
+            GetFullPathNameW(fixtureArt.c_str(), MAX_PATH, fixturePath, nullptr) > 0;
+        rt::Hstr file(fixturePath);
         auto sf = rt::result(rt::get(factoryFile, 6, file.h));
         auto ref = rt::get(factoryRef, 6, sf.v);
         auto stream = rt::readArt(ref);
         auto pic = fromData({stream.data(), U(stream.size())}, 156);
         logTest("lock API %d, fixture file %d, art reference %d, stream %d, artwork decoded %d", bool(lock),
                 bool(sf), bool(ref), int(stream.size()), bool(pic));
-        check(sf && ref && pic, "decode WinRT fixture");
+        check(fixtureReady && sf && ref && pic, "decode WinRT fixture");
+        DeleteFileW(fixturePath);
         logTest("Audio and FFT");
         sound.step(true);
-        logTest("audio client=%d rate=%u", bool(sound.cap), sound.rate);
+        AudioCapture fftFixture;
         for (int j = 0; j < 1024; j++)
-            sound.buf[j] = .25f * sinf(j * TAU * 10 / 1024);
-        sound.fft();
-        logTest("fft energy=%.2f peak=%.2f", sound.energy, *std::max_element(sound.band, sound.band + 48));
-        check(sound.energy > .5f && *std::max_element(sound.band, sound.band + 48) > .5f, "FFT peak");
+            fftFixture.buf[j] = .25f * sinf(j * TAU * 10 / 1024);
+        fftFixture.fft();
+        logTest("fft energy=%.2f peak=%.2f", fftFixture.energy, *std::max_element(fftFixture.band, fftFixture.band + 48));
+        check(fftFixture.energy > .5f && *std::max_element(fftFixture.band, fftFixture.band + 48) > .5f, "FFT peak");
         GuiCounts baseline;
         bool stable = true;
         for (int n = 0; n < 10; n++) {
@@ -1851,6 +1874,14 @@ int tests(wstring mode) {
                 check(fmtOk && iconOk && wpeBefore && wpeOn && wpeCleared,
                       "2.3.0 media format matchers, Win10 icon fallback, and Wallpaper Engine pass-through");
             }
+            // End the live desktop fixture before counting process-wide handles in the offscreen paint tests.
+            p.desk = 0;
+            updateDesk();
+            bool released = !videoMgr.desk.isOpen() && !gTaskbarHiddenFlag;
+            for (auto &tile : tiles) released &= tile.handle == nullptr;
+            check(released, "Zen fixture releases all desktop windows and the wallpaper decoder");
+            pump(40);
+
             {
                 // Dock Hover Window Switcher HUD & Custom Tray Context HUD logic + 12-cycle leak checks
                 bool ruOk = ruWindowCount(1) == L"1 окно" && ruWindowCount(2) == L"2 окна" &&
@@ -1872,10 +1903,18 @@ int tests(wstring mode) {
                     int pw = WinPeekMetrics::W, ph = WinPeekMetrics::height(2);
                     Surface s1(pw, ph);
                     { C c(s1.bitmap.get(), 1.f, &b1, 0, DOCK); paintWinPeek(c, sa, pw, ph, A_PEEK_WIN + 1, 1.f); }
-                    int cw = systray::ContextMenuMetrics::W, ch = systray::ContextMenuMetrics::height(false, true, false);
-                    Surface s2(cw, ch);
-                    { C c(s2.bitmap.get(), 1.f, &b2, 0, DOCK); systray::paintContextMenu(c, ti, false, true, false, false, false, cw, ch, A_TRAY_CTX_CLOSE, 1.f); }
-                    return b1.hits.size() >= 6 && b2.hits.size() == 4;
+                    auto menuContainsEndTask = [&](bool verified) {
+                        ti.verifiedExe = verified;
+                        ti.exePath = L"C:\\Test\\steam.exe";
+                        int cw = systray::ContextMenuMetrics::W;
+                        int ch = systray::ContextMenuMetrics::height(false, verified, false);
+                        Surface s2(cw, ch);
+                        C c(s2.bitmap.get(), 1.f, &b2, 0, DOCK);
+                        systray::paintContextMenu(c, ti, false, true, false, false, false, cw, ch, A_TRAY_CTX_CLOSE, 1.f);
+                        return std::any_of(b2.hits.begin(), b2.hits.end(),
+                                           [](const Hit &hit) { return hit.id == A_TRAY_CTX_KILL; });
+                    };
+                    return b1.hits.size() >= 6 && !menuContainsEndTask(false) && menuContainsEndTask(true);
                 };
                 bool hitOk = exHud();
                 GuiCounts before;
@@ -1888,13 +1927,6 @@ int tests(wstring mode) {
                 logTest("WinPeek+TrayCtx 12 cycles GDI %lu -> %lu USER %lu -> %lu", before.gdi, after.gdi, before.user, after.user);
                 check(ruOk && protOk && hitOk && stable, "WinPeek HUD & Custom Tray Context HUD zero leaks");
             }
-
-            // End the live desktop fixture before counting process-wide handles in the offscreen paint tests.
-            p.desk = 0;
-            updateDesk();
-            bool released = !videoMgr.desk.isOpen() && !gTaskbarHiddenFlag;
-            for (auto &tile : tiles) released &= tile.handle == nullptr;
-            check(released, "Zen fixture releases all desktop windows and the wallpaper decoder");
         }
     } else if (mode == L"--draw") {
         drawPreview();
@@ -2065,11 +2097,11 @@ int tests(wstring mode) {
     } else {
         logTest("audio sample");
         sound.step(true);
-        logTest("audio client=%d rate=%u", bool(sound.cap), sound.rate);
+        AudioCapture fftFixture;
         for (int j = 0; j < 1024; j++)
-            sound.buf[j] = .25f * sinf(j * TAU * 10 / 1024);
-        sound.fft();
-        logTest("fft energy=%.2f peak=%.2f", sound.energy, *std::max_element(sound.band, sound.band + 48));
+            fftFixture.buf[j] = .25f * sinf(j * TAU * 10 / 1024);
+        fftFixture.fft();
+        logTest("fft energy=%.2f peak=%.2f", fftFixture.energy, *std::max_element(fftFixture.band, fftFixture.band + 48));
         sound.free();
         notify(L"Ok");
         drawPreview();
@@ -2582,11 +2614,1271 @@ void wallpaperLibraryQa() {
     motion.snapPage(page);motion.snapHero(choice);toastEnd=0;
 }
 
+void musicOverlayLayoutQa() {
+    const auto savedPref = p;
+    const auto savedIni = ini;
+    const int savedPage = page, savedChoice = choice;
+    const bool savedPaused = paused;
+    const auto savedScreen = displays::active;
+    const auto savedArea = area;
+    const int savedSw = sw, savedSh = sh;
+    const float savedDs = ds;
+
+    // 1. Stage A geometry: 16:9, 21:9, vertical, negative multi-monitor, 100% immutability.
+    {
+        MusicPlacement sat{35, 45, 10000, 10000};
+        auto r2560 = musicLayout::toPixelRect(musicLayout::computeRect(0.f, 0.f, 2560.f, 1440.f, sat));
+        auto rNeg = musicLayout::toPixelRect(musicLayout::computeRect(-2560.f, 0.f, 2560.f, 1440.f, sat));
+        auto r219 = musicLayout::toPixelRect(musicLayout::computeRect(0.f, 0.f, 3440.f, 1440.f, sat));
+        auto rVert = musicLayout::toPixelRect(musicLayout::computeRect(0.f, 0.f, 1080.f, 1920.f, {15, 100, 0, 10000}));
+        auto rFull = musicLayout::toPixelRect(musicLayout::computeRect(-1920.f, -250.f, 1920.f, 1080.f, {100, 100, 2345, 6789}));
+        int px100 = 2345, py100 = 6789;
+        musicLayout::posFromTopLeft(0.f, 0.f, 2560.f, 1440.f, 100.f, 200.f, 100, px100, py100);
+        int pxInv = 0, pyInv = 0;
+        musicLayout::posFromTopLeft(-2560.f, 0.f, 2560.f, 1440.f, -896.f, 936.f, 35, pxInv, pyInv);
+        check(r2560.left == 1664 && r2560.top == 936 && (r2560.right - r2560.left) == 896 && (r2560.bottom - r2560.top) == 504 &&
+                  rNeg.left == -896 && rNeg.top == 936 && (rNeg.right - rNeg.left) == 896 &&
+                  r219.right == 3440 && r219.bottom == 1440 &&
+                  rVert.left == 0 && rVert.bottom == 1920 && (rVert.right - rVert.left) == 162 &&
+                  rFull.left == -1920 && rFull.top == -250 && rFull.right == 0 && rFull.bottom == 830 &&
+                  px100 == 2345 && py100 == 6789 && pxInv == 10000 && pyInv == 10000,
+              "musicLayout geometry across 16:9, 21:9, vertical, negative monitor and 100% immutability");
+
+        // Stage D signed drag delta on negative-X monitor & clamping.
+        RECT negMon{-2560, -120, 0, 1320};
+        MusicPlacement start{35, 45, 5000, 5000};
+        auto moved = musicDrag::applyDragDelta(negMon, start, {-1280, 600}, {-448, 1068});
+        auto clamped = musicDrag::applyDragDelta(negMon, start, {-1280, 600}, {5000, -5000});
+        check(moved.posX == 10000 && moved.posY == 10000 && clamped.posX == 10000 && clamped.posY == 0,
+              "musicDrag signed virtual-desktop drag delta and clamping");
+    }
+
+    {
+        wstring iniPath = qa + L"Audit-settings-copy.ini";
+        wchar_t absolute[MAX_PATH]{};
+        DWORD length = GetFullPathNameW(iniPath.c_str(), MAX_PATH, absolute, nullptr);
+        iniPath = (length > 0 && length < MAX_PATH) ? absolute : L"";
+        bool saved = false;
+        if (!iniPath.empty()) {
+            DeleteFileW(iniPath.c_str());
+            wstring profile = L"city=Казань";
+            profile.push_back(L'\0');
+            bool first = writeSettingsSection(iniPath, profile) &&
+                         WritePrivateProfileStringW(L"Other", L"title", L"東京", iniPath.c_str());
+            profile = L"city=Санкт-Петербург";
+            profile.push_back(L'\0');
+            bool second = writeSettingsSection(iniPath, profile);
+            wchar_t city[64]{}, other[64]{};
+            GetPrivateProfileStringW(L"Teto", L"city", L"", city, 64, iniPath.c_str());
+            GetPrivateProfileStringW(L"Other", L"title", L"", other, 64, iniPath.c_str());
+            saved = first && second && wstring(city) == L"Санкт-Петербург" && wstring(other) == L"東京";
+            DeleteFileW(iniPath.c_str());
+        }
+        check(saved, "atomic preferences preserve Unicode and unrelated INI sections");
+    }
+
+    // 2. Stage A INI serialization: clean install, legacy INI without music keys, corrupted/out-of-range values, all 11 scenes round-trip.
+    {
+        check(musicLayout::parseStrictInt(L"45", 100, 0, 100) == 45 &&
+                  musicLayout::parseStrictInt(L" 0 ", 100, 0, 100) == 0 &&
+                  musicLayout::parseStrictInt(L"abc", 100, 0, 100) == 100 &&
+                  musicLayout::parseStrictInt(L"45px", 100, 0, 100) == 100 &&
+                  musicLayout::parseStrictInt(L"-50", 100, 15, 100) == 15 &&
+                  musicLayout::parseStrictInt(L"999", 100, 15, 100) == 100 &&
+                  musicLayout::parseStrictInt(L"", 5000, 0, 10000) == 5000,
+              "musicLayout strict INI integer parsing and clamping");
+
+        wchar_t path[MAX_PATH]{};
+        DWORD n = GetFullPathNameW((qa + L"music-layout-qa.ini").c_str(), MAX_PATH, path, nullptr);
+        BYTE bom[] = {0xff, 0xfe};
+        if (n && n < MAX_PATH && writeData(path, {bom, 2})) {
+            // Legacy INI without any music* keys
+            WritePrivateProfileStringW(L"Teto", L"bg", L"2", path);
+            WritePrivateProfileStringW(L"Teto", L"opacity", L"77", path);
+            Pref legacyPref;
+            musicLayout::loadFromIni(legacyPref, path);
+            bool legacyDefaults = true;
+            for (int i = 0; i < MUSIC_SCENES; ++i) legacyDefaults &= legacyPref.musicLayout[i].isDefault();
+
+            // Corrupted and out-of-range values
+            WritePrivateProfileStringW(L"Teto", L"music2Size", L"notanumber", path);
+            WritePrivateProfileStringW(L"Teto", L"music2Opacity", L"-12", path);
+            WritePrivateProfileStringW(L"Teto", L"music2X", L"99999", path);
+            WritePrivateProfileStringW(L"Teto", L"music2Y", L"50px", path);
+            Pref corruptPref;
+            musicLayout::loadFromIni(corruptPref, path);
+            bool corruptSafe = corruptPref.musicLayout[2].sizePct == 100 &&
+                               corruptPref.musicLayout[2].opacityPct == 0 &&
+                               corruptPref.musicLayout[2].posX == 10000 &&
+                               corruptPref.musicLayout[2].posY == 5000;
+
+            // Round-trip all 11 independent scenes through full settings(true) / settings(false)
+            ini = path;
+            testing = false;
+            p = Pref{};
+            p.opacity = 79;
+            p.intensity = 61;
+            for (int i = 0; i < MUSIC_SCENES; ++i) {
+                p.musicLayout[i] = {15 + i * 8, i * 10, i * 1000, 10000 - i * 1000};
+            }
+            p.musicLayout[2] = {35, 45, 10000, 10000};
+            settings(true);
+            p = Pref{};
+            settings(false);
+            testing = true;
+            bool all11Ok = (p.opacity == 79 && p.intensity == 61 &&
+                            p.musicLayout[2] == MusicPlacement{35, 45, 10000, 10000} &&
+                            p.musicLayout[0] == MusicPlacement{15, 0, 0, 10000} &&
+                            p.musicLayout[10] == MusicPlacement{95, 100, 10000, 0});
+            DeleteFileW(path);
+            check(legacyDefaults && corruptSafe && all11Ok,
+                  "musicLayout INI legacy defaults, corruption recovery, and 11-scene round-trip");
+        } else {
+            check(false, "create isolated music-layout-qa.ini");
+        }
+    }
+
+    // 3. Stage B rendering & single-pass opacity on final composited pixels (Saturn 100%, 35%/45%, 0%, Aurora overlay, Globe).
+    {
+        p = savedPref;
+        paused = false;
+        p.overlays = 1;
+        p.effect = 5;
+        p.mode = 2; // Saturn
+        const int W = 640, H = 360;
+        const float T = 3.6f;
+
+        // 100/100/5000/5000 must match raw visual() pixel-for-pixel.
+        Surface rawFull(W, H), overlayFull(W, H);
+        p.musicLayout[2] = MusicPlacement{};
+        { C c(rawFull.bitmap.get(), 1.f, nullptr, 0, FX); visual(c, 2, 0, 0, float(W), float(H), T, true, true); }
+        { C c(overlayFull.bitmap.get(), 1.f, nullptr, 0, FX); ambient(c, 5, 0, 0, float(W), float(H), T, true); }
+        bool fullExact = memcmp(rawFull.data, overlayFull.data, size_t(W) * H * 4) == 0;
+
+        // Bright wallpaper background: verify 0% leaves background byte-identical; 35%/45% makes Saturn center translucent!
+        Surface bgOnly(W, H), bgZero(W, H), bgHalf(W, H), bgOpaqueSmall(W, H);
+        auto fillBrightBg = [&](Surface &s) {
+            C c(s.bitmap.get(), 1.f, nullptr, 0, FX);
+            c.fade(0, 0, float(W), float(H), 0, 0xfff0f4fc, 0xffd8e4f8, true);
+        };
+        fillBrightBg(bgOnly);
+        fillBrightBg(bgZero);
+        fillBrightBg(bgHalf);
+        fillBrightBg(bgOpaqueSmall);
+
+        MusicPlacement mpZero{35, 0, 10000, 10000};
+        MusicPlacement mpHalf{35, 45, 10000, 10000};
+        MusicPlacement mpSolid{35, 100, 10000, 10000};
+        { C c(bgZero.bitmap.get(), 1.f, nullptr, 1, FX); drawMusicOverlay(c, 2, 0, 0, float(W), float(H), T, true, mpZero); }
+        { C c(bgHalf.bitmap.get(), 1.f, nullptr, 1, FX); drawMusicOverlay(c, 2, 0, 0, float(W), float(H), T, true, mpHalf); }
+        { C c(bgOpaqueSmall.bitmap.get(), 1.f, nullptr, 1, FX); drawMusicOverlay(c, 2, 0, 0, float(W), float(H), T, true, mpSolid); }
+
+        bool zeroExact = memcmp(bgOnly.data, bgZero.data, size_t(W) * H * 4) == 0;
+        // Top-left quadrant outside bottom-right 35% Saturn must stay 100% untouched wallpaper.
+        bool outsideUntouched = true;
+        for (int y = 0; y < H / 2 && outsideUntouched; ++y)
+            for (int x = 0; x < W / 2; ++x)
+                if (memcmp(bgOnly.data + 4 * (size_t(y) * W + x), bgHalf.data + 4 * (size_t(y) * W + x), 4) != 0) {
+                    outsideUntouched = false;
+                    break;
+                }
+        // Sample Saturn sphere center inside bottom-right 35% rect: 45% opacity must blend visibly between bgOnly and bgOpaqueSmall!
+        auto sr = musicLayout::computeRect(0.f, 0.f, float(W), float(H), mpHalf);
+        int scx = int(sr.x + sr.w * 0.5f), scy = int(sr.y + sr.h * 0.5f);
+        auto lumaAt = [&](const Surface &s, int cx, int cy) {
+            double sum = 0; int cnt = 0;
+            for (int dy = -6; dy <= 6; ++dy)
+                for (int dx = -6; dx <= 6; ++dx) {
+                    const BYTE *px = s.data + 4 * (size_t(cy + dy) * W + (cx + dx));
+                    sum += 0.114 * px[0] + 0.587 * px[1] + 0.299 * px[2];
+                    ++cnt;
+                }
+            return sum / max(1, cnt);
+        };
+        double lBg = lumaAt(bgOnly, scx, scy);
+        double lSolid = lumaAt(bgOpaqueSmall, scx, scy);
+        double lHalf = lumaAt(bgHalf, scx, scy);
+        // At 45% opacity, lHalf should sit squarely between lSolid (dark/colored planet) and lBg (bright background)!
+        bool halfBlended = (lBg > 200.0 && lSolid < lBg - 30.0 && lHalf > lSolid + 15.0 && lHalf < lBg - 10.0);
+
+        // Premultiplied BGRA single-pass software fallback scales all 4 channels equally once.
+        Surface swTest(16, 16);
+        { C c(swTest.bitmap.get(), 1.f, nullptr, 0, FX); c.box(0, 0, 16, 16, 0, 0xffc86432); }
+        musicLayout::scalePremulBgraAlpha(swTest.data, 16, 16, 16 * 4, 0.5f);
+        bool premulOk = abs(int(swTest.data[3]) - 128) <= 1 && abs(int(swTest.data[2]) - 100) <= 1 &&
+                        abs(int(swTest.data[1]) - 50) <= 1 && abs(int(swTest.data[0]) - 25) <= 1;
+
+        // Non-DComp ULW SourceConstantAlpha hook verification + no alpha bleed to non-music effects.
+        BYTE capturedAlpha = 0;
+        auto prevHook = gPresentHook;
+        gPresentHook = [](int, HWND, int, int, const Surface &) -> bool { return true; };
+        swTest.present(nullptr, 0, 0, FX, 115);
+        capturedAlpha = gLastPresentAlpha;
+        swTest.present(nullptr, 0, 0, WALL, 255);
+        BYTE wallAlpha = gLastPresentAlpha;
+        gPresentHook = prevHook;
+
+        // 0% opacity disables desktop FX scheduling without altering particlesEnabled() or non-music modes.
+        p.effect = 5; p.mode = 2; p.musicLayout[2] = mpZero;
+        bool zeroHidesDeskFx = !desktopEffectActive() && particlesEnabled();
+        p.effect = 4; // Aurora
+        bool auroraStillActive = desktopEffectActive();
+        // Music Aurora (fx=5, mode=4) stays transparent overlay (no opaque night sky!).
+        p.effect = 5; p.mode = 4; p.musicLayout[4] = {60, 100, 5000, 5000}; p.intensity = 50;
+        Surface musAur(320, 180);
+        { C c(musAur.bitmap.get(), 1.f, nullptr, 0, FX); ambient(c, 5, 0, 0, 320, 180, T, true); }
+        double aurCornerA = musAur.data[3]; // top-left outside 60% centered box MUST be 0!
+        double aurBotA = 0;
+        for (int x = 0; x < 320; ++x) aurBotA += musAur.data[4 * (175 * 320 + x) + 3];
+        aurBotA /= 320.0;
+
+        logTest("Saturn luma bg=%.1f solid=%.1f half45=%.1f ulwA=%u/%u aurCorner=%.0f aurBot=%.1f",
+                lBg, lSolid, lHalf, unsigned(capturedAlpha), unsigned(wallAlpha), aurCornerA, aurBotA);
+        check(fullExact && zeroExact && outsideUntouched && halfBlended && premulOk &&
+                  capturedAlpha == 115 && wallAlpha == 255 && zeroHidesDeskFx && auroraStillActive &&
+                  aurCornerA == 0.0 && aurBotA < 2.0,
+              "Stage B final composited opacity, 100% identity, 0% clean clear, ULW alpha, and Music Aurora transparency");
+
+        // Save comparative Saturn Before (100%/100%) vs After (35%/45% bottom-right) visual QA PNG on real wallpaper!
+        const int cw = 640, ch = 360;
+        Surface cmp(cw * 2 + 16, ch);
+        auto wp = artwork(4, 1280);
+        {
+            C c(cmp.bitmap.get(), 1.f, nullptr, 0xff0d0e13, FX);
+            c.day = false;
+            for (int side = 0; side < 2; ++side) {
+                float ox = float(side * (cw + 16));
+                if (wp) studioRaster::photo(c, wp.get(), ox, 0, float(cw), float(ch), 0.f);
+                MusicPlacement mp = side == 0 ? MusicPlacement{100, 100, 5000, 5000}
+                                              : MusicPlacement{35, 45, 10000, 10000};
+                drawMusicOverlay(c, 2, ox, 0, float(cw), float(ch), T, true, mp);
+                c.box(ox + 12, 12, 232, 28, 7, 0xcc0d0e13, 0x30ffffff);
+                c.tx(side == 0 ? L"До · Сатурн 100% / 100%" : L"После · Сатурн 35% / 45% (низ-право)",
+                     ox + 20, 12, 218, 28, 12.f, 0xffffffff, 1);
+            }
+        }
+        checkPng(cmp.bitmap.get(), qa + L"Saturn-before-after.png");
+    }
+
+    // 4. Stage B DComp WallCompositor fxEff opacity lifecycle (when DComp available on host).
+    if (compositor.ready || compositor.init()) {
+        HWND probe = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                                     L"STATIC", L"", WS_POPUP, -20000, -20000, 128, 72, nullptr, nullptr, inst, nullptr);
+        if (probe) {
+            WallCompositor wc;
+            bool bound = wc.bind(probe, 128, 72);
+            bool hasEff = wc.hasFxOpacityEffect();
+            bool set45 = wc.setFxOpacity(0.45f) && fabsf(wc.currentFxOpacity() - 0.45f) < 0.002f;
+            wc.clearFx();
+            bool reset1 = fabsf(wc.currentFxOpacity() - 1.f) < 0.002f;
+            wc.reset();
+            DestroyWindow(probe);
+            check(bound && (!hasEff || (set45 && reset1)), "WallCompositor fxEff applies opacity and resets on clearFx");
+        }
+    }
+
+    // 5. Stage C & D: Studio editor RU/EN dark/light UI, draft isolation, FACE switch safety, 20 cycles GDI/USER & no extra decoder.
+    {
+        p = savedPref;
+        paused = false;
+        p.effect = 5;
+        p.mode = 2;
+        p.musicLayout[2] = {100, 100, 5000, 5000};
+        displays::active = {nullptr, {0, 0, 2560, 1440}, {0, 0, 2560, 1400}, L"qa", 1.f, true, 75};
+        area = displays::active.work; sw = 2560; sh = 1440; ds = 1.f;
+
+        // Verify entry button on normal musicPage + editor UI in RU/EN & dark/light
+        bool uiOk = true;
+        for (int lang = 0; lang < 2; ++lang) for (int day = 0; day < 2; ++day) {
+            p.language = lang; english.store(lang != 0); p.light = day;
+            page = 4; motion.snapPage(4);
+            musicEditor.open = false;
+            Surface s(DW, DH);
+            Buttons b;
+            { C c(s.bitmap.get(), 1.f, &b, ink, STUDIO); studioDraw(c); }
+            uiOk &= (b.detect(float(CX + 3 * 208 + 80), 374.f) == A_MUSIC_WALL &&
+                     b.detect(float(CX + 3 * 208 + 182), 374.f) == A_MUSIC_EDIT);
+
+            openMusicEditor(2);
+            musicEditor.draft = {35, 45, 10000, 10000};
+            { C c(s.bitmap.get(), 1.f, &b, ink, STUDIO); studioDraw(c); }
+            auto hasId = [&](int id) {
+                return std::any_of(b.hits.begin(), b.hits.end(), [id](const Hit &h) { return h.id == id; });
+            };
+            uiOk &= hasId(A_MUSIC_MOCKUP) && hasId(A_MUSIC_SIZE) && hasId(A_MUSIC_OPACITY) &&
+                    hasId(A_MUSIC_ALIGN) && hasId(A_MUSIC_ALIGN + 8) &&
+                    hasId(A_MUSIC_CENTER) && hasId(A_MUSIC_RESET) && hasId(A_MUSIC_DESK_MOVE) &&
+                    hasId(A_MUSIC_CANCEL) && hasId(A_MUSIC_DONE);
+            if (lang == day)
+                checkPng(s.bitmap.get(), qa + (lang ? L"EN-light-MusicEditor.png" : L"RU-dark-MusicEditor.png"));
+            cancelMusicEditor();
+        }
+        p.language = 0; english.store(false); p.light = 0;
+
+        // Draft isolation + FACE switch while editor open must NOT corrupt scene 3!
+        openMusicEditor(2);
+        musicEditor.draft = {35, 45, 10000, 10000};
+        useAction(A_VISNEXT, FACE); // switches p.mode to 3 externally
+        bool modeLocked = musicEditor.open && musicEditor.mode == 2 &&
+                          p.musicLayout[2].isDefault() && p.musicLayout[3].isDefault();
+        commitMusicEditor();
+        bool committedRight = !musicEditor.open && p.musicLayout[2] == MusicPlacement{35, 45, 10000, 10000} &&
+                              p.musicLayout[3].isDefault() && !musicEditor.scratch.bitmap;
+        check(uiOk && modeLocked && committedRight,
+              "Studio Music Editor RU/EN dark/light targets, draft isolation and FACE switch safety");
+
+        // Slider normalization (15..100% size, true 0..100% opacity) & Ctrl+K discoverability
+        {
+            Surface s(DW, DH);
+            Buttons b;
+            openMusicEditor(2);
+            { C c(s.bitmap.get(), 1.f, &b, ink, STUDIO); studioDraw(c); }
+            auto findHit = [&](int id) -> const Hit * {
+                for (const auto &h : b.hits) if (h.id == id) return &h;
+                return nullptr;
+            };
+            const Hit *hs = findHit(A_MUSIC_SIZE);
+            const Hit *ho = findHit(A_MUSIC_OPACITY);
+            bool sliderOk = hs && ho;
+            if (sliderOk) {
+                adjust(b, A_MUSIC_SIZE, hs->x + 4.f, false);
+                int szMin = musicEditor.draft.sizePct;
+                adjust(b, A_MUSIC_SIZE, hs->x + hs->w - 4.f, false);
+                int szMax = musicEditor.draft.sizePct;
+                adjust(b, A_MUSIC_OPACITY, ho->x + 4.f, false);
+                int opMin = musicEditor.draft.opacityPct;
+                adjust(b, A_MUSIC_OPACITY, ho->x + ho->w - 4.f, false);
+                int opMax = musicEditor.draft.opacityPct;
+                sliderOk = (szMin == 15 && szMax == 100 && opMin == 0 && opMax == 100);
+            }
+            cancelMusicEditor();
+            commands::query = L"сатурн"; commands::filter();
+            bool cmdFound = std::any_of(commands::items.begin(), commands::items.end(),
+                                        [](const auto &e) { return e.id == A_MUSIC_EDIT; });
+            commands::query.clear(); commands::filter();
+            check(sliderOk && cmdFound, "Music Editor sliders normalize 15..100% and 0..100% cleanly and Ctrl+K finds editor");
+        }
+
+        // 20 open -> slider -> align -> nudge -> cancel/done cycles: zero GDI/USER growth & zero second decoder!
+        p.mode = 2;
+        Surface s(DW, DH);
+        Buttons b;
+        // One warmup cycle before GuiCounts snapshot (matches dockResources pattern)
+        openMusicEditor(2);
+        musicEditor.draft = {35, 45, 5000, 5000};
+        { C c(s.bitmap.get(), 1.f, &b, ink, STUDIO); studioDraw(c); }
+        cancelMusicEditor();
+        GuiCounts beforeCycles;
+        bool cyclesOk = true;
+        for (int i = 0; i < 20; ++i) {
+            openMusicEditor(i % MUSIC_SCENES);
+            musicEditor.draft = {35, 45, 5000, 5000};
+            { C c(s.bitmap.get(), 1.f, &b, ink, STUDIO); studioDraw(c); }
+            useAction(A_MUSIC_ALIGN + (i % 9), STUDIO);
+            nudgeMusicDraft(100, -100);
+            useAction(A_MUSIC_CENTER, STUDIO);
+            if (i % 2 == 0) cancelMusicEditor();
+            else {
+                // Commit without disk write (testing==true skips settings write)
+                commitMusicEditor();
+            }
+            cyclesOk &= !musicEditor.open && !musicEditor.scratch.bitmap && !videoMgr.uiPreview.thread;
+        }
+        GuiCounts afterCycles;
+        logTest("MusicEditor 20 cycles GDI %lu -> %lu USER %lu -> %lu",
+                beforeCycles.gdi, afterCycles.gdi, beforeCycles.user, afterCycles.user);
+        check(cyclesOk && beforeCycles.same(afterCycles),
+              "20 Music Editor cycles hold GDI/USER steady, free scratch, and spawn no second decoder");
+
+        // Stage D direct desktop drag window lifecycle: start -> WM_CANCELMODE -> Esc -> clean destroy.
+        {
+            p.desk = p.wall = 1; p.wpePass = 0; p.effect = 5; p.mode = 2;
+            p.musicLayout[2] = {35, 45, 5000, 5000};
+            openMusicEditor(2);
+            bool started = musicDrag::start();
+            bool hasWindows = started && musicEditor.onDesktop &&
+                              IsWindow(musicDrag::frameWnd) && IsWindow(musicDrag::ctrlWnd) &&
+                              (GetWindowLongPtrW(musicDrag::frameWnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT);
+            musicEditor.draft.posX = 9000;
+            SendMessageW(musicDrag::ctrlWnd, WM_CANCELMODE, 0, 0);
+            SendMessageW(musicDrag::ctrlWnd, WM_KEYDOWN, VK_ESCAPE, 0);
+            bool tornDown = !musicEditor.onDesktop && !musicDrag::frameWnd && !musicDrag::ctrlWnd &&
+                            !musicDrag::frameSurf.bitmap && !musicDrag::ctrlSurf.bitmap &&
+                            musicEditor.draft.posX == 5000;
+            cancelMusicEditor();
+            check(hasWindows && tornDown, "Stage D desktop drag frame/control lifecycle, Esc revert, and clean teardown");
+        }
+    }
+
+    musicEditor.open = false;
+    musicEditor.onDesktop = false;
+    musicEditor.releaseScratch();
+    p = savedPref;
+    ini = savedIni;
+    page = savedPage;
+    choice = savedChoice;
+    paused = savedPaused;
+    english.store(p.language != 0);
+    displays::active = savedScreen;
+    area = savedArea;
+    sw = savedSw;
+    sh = savedSh;
+    ds = savedDs;
+    motion.snapPage(page);
+    motion.snapHero(choice);
+    toastEnd = 0;
+}
+
+void notesWidgetCopyExpandQa() {
+    const auto savedPref = p;
+    const int savedFirst = agenda::firstTask;
+    const bool savedInstant = motion.instant;
+    const bool savedEng = english.load();
+
+    notesAnim::close();
+    notesAnim::copiedIdx = -1;
+    notesAnim::copiedUntil = 0;
+    notesAnim::lastCopiedText.clear();
+
+    p.tasks.clear();
+    p.done = 0;
+    p.daily = 1;
+    const wstring longRu = L"Проверить релиз TetoDesk 2.4.1: заметки должны раскрываться полностью без обрезания и копироваться в буфер обмена в один клик с плавной анимацией.";
+    const wstring longEn = L"Verify TetoDesk 2.4.1 release: long notes expand smoothly with full multi-line wrapping, zero ellipsis clipping, and one-click animated clipboard copy.";
+    p.tasks.push_back(longRu);
+    p.tasks.push_back(L"Собрать релизный ZIP и проверить SHA256SUMS");
+    p.tasks.push_back(L"Подготовить план на 2.5");
+    agenda::firstTask = 0;
+    p.language = 0;
+    english.store(false);
+    p.light = 0;
+    motion.instant = true;
+
+    // 1. Compact mode exposes checkbox, expand, copy, repeat, delete without dropping legacy controls
+    {
+        Surface s(widths[NOTES], heights[NOTES]);
+        Buttons b;
+        {
+            C c(s.bitmap.get(), 1.f, &b, 0, NOTES);
+            widget(c, NOTES, true);
+        }
+        auto has = [&](int id) {
+            return std::any_of(b.hits.begin(), b.hits.end(), [id](const Hit &h) { return h.id == id; });
+        };
+        // Transparent widget must NOT use ClearType (alpha channel must stay smooth multi-level PARGB)
+        bool seenAlpha[256]{};
+        int midLevels = 0;
+        const auto *px = reinterpret_cast<const uint32_t *>(s.data);
+        for (int i = 0; i < s.w * s.h; ++i) {
+            unsigned a = (px[i] >> 24) & 255u;
+            if (a > 0 && a < 255 && !seenAlpha[a]) {
+                seenAlpha[a] = true;
+                ++midLevels;
+            }
+        }
+        check(has(A_TODO) && has(A_EXPAND_TASK) && has(A_COPY_TASK) && has(A_REPEAT_TASK) &&
+                  has(A_DELETE_TASK) && midLevels >= 16,
+              "Notes compact list exposes expand/copy/repeat/delete and preserves smooth PARGB alpha");
+    }
+
+    // 2. Smooth animation progression (expand -> copy pulse -> collapse) when !motion.instant
+    {
+        motion.instant = false;
+        int expH = computeExpandedNoteHeight(p.tasks[0]);
+        useAction(A_EXPAND_TASK, NOTES);
+        bool started = notesAnim::expandedIdx == 0 && notesCanvasHeight() == expH && expH > heights[NOTES];
+        Ticks t0 = now();
+        notesAnim::lastStepMs = t0;
+        float prevT = notesAnim::expandT;
+        bool progressed = false;
+        for (int step = 1; step <= 40; ++step) {
+            notesAnim::step(t0 + Ticks(step) * 16ULL);
+            if (notesAnim::expandT > prevT) progressed = true;
+            prevT = notesAnim::expandT;
+        }
+        bool reachedOpen = notesAnim::expandT >= 0.99f && notesAnim::visualHeight(heights[NOTES]) >= float(expH - 1);
+
+        // Copy inside expanded card
+        useAction(A_COPY_TASK, NOTES);
+        bool copiedOk = notesAnim::lastCopiedText == longRu && notesAnim::copyPulse(0, now()) > 0.1f;
+
+        // Verify expanded card hit targets + render side-by-side RU-dark visual QA PNG
+        {
+            int cw = widths[NOTES], ch = max(heights[NOTES], expH);
+            Surface shot(cw * 2 + 36, ch + 32);
+            Buttons bExp;
+            {
+                C c(shot.bitmap.get(), 1.f, nullptr, ink, STUDIO);
+                c.day = false;
+                // Left: compact list with active copy pulse
+                {
+                    auto st = c.g.Save();
+                    c.g.TranslateTransform(12.f, 16.f);
+                    int savedExp = notesAnim::expandedIdx, savedRen = notesAnim::renderIdx;
+                    float savedT = notesAnim::expandT;
+                    notesAnim::expandedIdx = -1; notesAnim::renderIdx = -1; notesAnim::expandT = 0.f;
+                    widget(c, NOTES, true);
+                    notesAnim::expandedIdx = savedExp; notesAnim::renderIdx = savedRen; notesAnim::expandT = savedT;
+                    c.g.Restore(st);
+                }
+                // Right: fully expanded card with active Copied confirmation
+                {
+                    Surface expSurf(cw, ch);
+                    {
+                        C ec(expSurf.bitmap.get(), 1.f, &bExp, 0, NOTES);
+                        widget(ec, NOTES, true);
+                    }
+                    c.img(expSurf.bitmap.get(), float(cw + 24), 16.f, float(cw), float(ch), 1.f, false);
+                }
+            }
+            auto hasE = [&](int id) {
+                return std::any_of(bExp.hits.begin(), bExp.hits.end(), [id](const Hit &h) { return h.id == id; });
+            };
+            checkPng(shot.bitmap.get(), qa + L"RU-dark-NotesExpanded.png");
+            check(started && progressed && reachedOpen && copiedOk &&
+                      hasE(A_COPY_TASK) && hasE(A_COLLAPSE_TASK) && hasE(A_TODO) &&
+                      hasE(A_REPEAT_TASK) && hasE(A_DELETE_TASK),
+                  "Notes expand/copy animation progresses smoothly and exposes full-card controls");
+        }
+
+        // Collapse smoothly back to compact height
+        useAction(A_COLLAPSE_TASK, NOTES);
+        Ticks t1 = now();
+        notesAnim::lastStepMs = t1;
+        for (int step = 1; step <= 45; ++step) notesAnim::step(t1 + Ticks(step) * 16ULL);
+        bool collapsed = notesAnim::expandedIdx == -1 && notesAnim::expandT <= 0.002f &&
+                         notesCanvasHeight() == heights[NOTES];
+
+        // Light EN expanded render + erase safety
+        p.language = 1; english.store(true); p.light = 1;
+        p.tasks[0] = longEn;
+        notesAnim::copiedIdx = -1; notesAnim::copiedUntil = 0;
+        motion.instant = true;
+        useAction(A_EXPAND_TASK, NOTES);
+        {
+            int cw = widths[NOTES], ch = notesCanvasHeight();
+            Surface shot(cw + 24, ch + 24);
+            {
+                C c(shot.bitmap.get(), 1.f, nullptr, ink, STUDIO);
+                c.day = true;
+                c.box(0, 0, float(shot.w), float(shot.h), 0, ink);
+                Surface expSurf(cw, ch);
+                {
+                    C ec(expSurf.bitmap.get(), 1.f, nullptr, 0, NOTES);
+                    widget(ec, NOTES, true);
+                }
+                c.img(expSurf.bitmap.get(), 12.f, 12.f, float(cw), float(ch), 1.f, false);
+            }
+            checkPng(shot.bitmap.get(), qa + L"EN-light-NotesExpanded.png");
+        }
+        agenda::erase(p, 0);
+        bool eraseSafe = notesAnim::expandedIdx == -1 && notesAnim::renderIdx == -1 &&
+                         notesCanvasHeight() == heights[NOTES];
+        // Also verify opaque Studio C sets opaque=true while transparent widget C sets opaque=false
+        Surface opq(32, 32), trp(32, 32);
+        bool opaqueFlagOk = false;
+        {
+            C co(opq.bitmap.get(), 1.f, nullptr, ink, STUDIO);
+            C ct(trp.bitmap.get(), 1.f, nullptr, 0, NOTES);
+            opaqueFlagOk = co.opaque && !ct.opaque;
+        }
+        check(collapsed && eraseSafe && opaqueFlagOk,
+              "Notes collapse animation, erase index cleanup, and Studio ClearType opacity flag verified");
+    }
+
+    // 3. Calendar multi-note storage, 1-click delete, copy, full expand animation & 3-panel visual render
+    {
+        auto savedMonth = agenda::month;
+        wstring savedNotes[32];
+        for (int i = 0; i < 32; ++i) savedNotes[i] = agenda::notes[i];
+
+        p.language = 0;
+        english.store(false);
+        p.light = 0;
+        agenda::month = SYSTEMTIME{2026, 12, 2, 1, 0, 0, 0, 0};
+        for (int i = 0; i < 32; ++i) agenda::notes[i].clear();
+
+        // Storage round-trip: legacy single note, multi-note join/split, reliable delete (even repeated)
+        wchar_t tmpDir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmpDir);
+        wstring calIni = wstring(tmpDir) + L"tetodesk-cal-qa.ini";
+        DeleteFileW(calIni.c_str());
+        SYSTEMTIME d29 = agenda::month;
+        d29.wDay = 29;
+        vector<wstring> multi = {
+            L"Выпустить финальный релиз TetoDesk 2.4.1 на GitHub и проверить SHA256SUMS.txt после загрузки.",
+            L"Накидать список фич для крупного апдейта 2.5",
+            L"Записать короткий ролик с новыми заметками"
+        };
+        wstring packed = agenda::joinNotes(multi);
+        bool ioOk = agenda::write(calIni, d29, packed) &&
+                    agenda::splitNotes(agenda::read(calIni, d29)) == multi &&
+                    agenda::write(calIni, d29, L"") &&
+                    agenda::read(calIni, d29).empty() &&
+                    agenda::write(calIni, d29, L""); // deleting absent key must still succeed
+        DeleteFileW(calIni.c_str());
+
+        // Populate 1, 2, 3 notes on different days for grid dots & drawer tests
+        agenda::notes[10] = L"Одиночная старая заметка";
+        agenda::notes[18] = agenda::joinNotes({L"Первая", L"Вторая"});
+        agenda::notes[29] = packed;
+
+        motion.instant = false;
+        calAnim::closeDay();
+        useAction(A_DAY + 29, CALENDAR);
+        Ticks tc = now();
+        calAnim::lastStepMs = tc;
+        for (int step = 1; step <= 40; ++step) calAnim::step(tc + Ticks(step) * 16ULL);
+        bool drawerOpened = calAnim::activeDay == 29 && calAnim::drawerT >= 0.99f;
+
+        // Render 3-panel visual QA: Month Grid (multi-dots) | Day List (3 notes) | Full Expanded Note (copied)
+        int cw = widths[CALENDAR];
+        int expCalH = computeExpandedNoteHeight(multi[0], cw);
+        int ch = max(heights[CALENDAR], expCalH);
+        Surface calShot(cw * 3 + 48, ch + 32);
+        Buttons bList, bSingle;
+        {
+            C c(calShot.bitmap.get(), 1.f, nullptr, ink, STUDIO);
+            c.day = false;
+            // Panel 1: Month grid with 1/2/3 dots
+            {
+                Surface s1(cw, heights[CALENDAR]);
+                int sAct = calAnim::activeDay, sRen = calAnim::renderDay;
+                float sDt = calAnim::drawerT;
+                calAnim::activeDay = 0; calAnim::renderDay = 0; calAnim::drawerT = 0.f;
+                { C g1(s1.bitmap.get(), 1.f, nullptr, 0, CALENDAR); widget(g1, CALENDAR, true); }
+                calAnim::activeDay = sAct; calAnim::renderDay = sRen; calAnim::drawerT = sDt;
+                c.img(s1.bitmap.get(), 12.f, 16.f, float(cw), float(heights[CALENDAR]), 1.f, false);
+            }
+            // Panel 2: Day notes list (29 декабря, 3 notes)
+            {
+                Surface s2(cw, heights[CALENDAR]);
+                { C g2(s2.bitmap.get(), 1.f, &bList, 0, CALENDAR); widget(g2, CALENDAR, true); }
+                c.img(s2.bitmap.get(), float(cw + 24), 16.f, float(cw), float(heights[CALENDAR]), 1.f, false);
+            }
+            // Panel 3: Full expanded single note with active Copied pulse
+            useAction(A_CAL_EXPAND + 0, CALENDAR);
+            Ticks tn = now();
+            calAnim::lastStepMs = tn;
+            for (int step = 1; step <= 40; ++step) calAnim::step(tn + Ticks(step) * 16ULL);
+            useAction(A_CAL_COPY + 0, CALENDAR);
+            {
+                Surface s3(cw, calCanvasHeight());
+                { C g3(s3.bitmap.get(), 1.f, &bSingle, 0, CALENDAR); widget(g3, CALENDAR, true); }
+                c.img(s3.bitmap.get(), float(cw * 2 + 36), 16.f, float(cw), float(calCanvasHeight()), 1.f, false);
+            }
+        }
+        checkPng(calShot.bitmap.get(), qa + L"RU-dark-CalendarNotes.png");
+
+        auto hasIn = [](const Buttons &bt, int id) {
+            return std::any_of(bt.hits.begin(), bt.hits.end(), [id](const Hit &h) { return h.id == id; });
+        };
+        bool copyAndExpandOk = calAnim::expandedIdx == 0 && calAnim::noteT >= 0.99f &&
+                               calAnim::lastCopiedText == multi[0] && calAnim::copyPulse(0, now()) > 0.1f &&
+                               hasIn(bList, A_CAL_BACK) && hasIn(bList, A_CAL_ADD) &&
+                               hasIn(bList, A_CAL_EXPAND) && hasIn(bList, A_CAL_COPY) && hasIn(bList, A_CAL_DEL) &&
+                               hasIn(bSingle, A_CAL_NOTE_BACK) && hasIn(bSingle, A_CAL_COPY) &&
+                               hasIn(bSingle, A_CAL_EDIT) && hasIn(bSingle, A_CAL_DEL);
+
+        // 1-click delete removes note 0 cleanly and collapses back to remaining 2 notes
+        useAction(A_CAL_DEL + 0, CALENDAR);
+        auto afterDel = agenda::dayList(29);
+        bool delOk = afterDel.size() == 2 && afterDel[0] == multi[1] && calAnim::expandedIdx == -1;
+
+        // Back closes drawer cleanly, preserving targetH during collapse easing and signaling final settle frame
+        useAction(A_CAL_EXPAND + 0, CALENDAR);
+        Ticks te = now();
+        calAnim::lastStepMs = te;
+        for (int step = 1; step <= 40; ++step) calAnim::step(te + Ticks(step) * 16ULL);
+        int expPeakH = calAnim::targetH;
+        calAnim::closeNote();
+        bool preservedOnFrame0 = calAnim::targetH == expPeakH && calAnim::activeHeight();
+        bool finalNoteSettleRepainted = false;
+        Ticks tns = now();
+        calAnim::lastStepMs = tns;
+        for (int step = 1; step <= 60; ++step) {
+            bool r = calAnim::step(tns + Ticks(step) * 16ULL);
+            if (calAnim::noteT <= 0.002f) {
+                finalNoteSettleRepainted = r;
+                break;
+            }
+        }
+        useAction(A_CAL_BACK, CALENDAR);
+        Ticks tb = now();
+        calAnim::lastStepMs = tb;
+        bool finalDrawerSettleRepainted = false;
+        for (int step = 1; step <= 60; ++step) {
+            bool r = calAnim::step(tb + Ticks(step) * 16ULL);
+            if (calAnim::drawerT <= 0.002f) {
+                finalDrawerSettleRepainted = r;
+                break;
+            }
+        }
+        bool closedOk = calAnim::activeDay == 0 && calAnim::drawerT <= 0.002f &&
+                        calAnim::noteT <= 0.002f && calCanvasHeight() == heights[CALENDAR] &&
+                        preservedOnFrame0 && finalNoteSettleRepainted && finalDrawerSettleRepainted;
+
+        // Verify notesAnim final settle repaint signal too
+        notesAnim::open(0, 320);
+        Ticks tno = now();
+        notesAnim::lastStepMs = tno;
+        for (int step = 1; step <= 40; ++step) notesAnim::step(tno + Ticks(step) * 16ULL);
+        notesAnim::close();
+        bool notesSettleRepainted = false;
+        Ticks tnc = now();
+        notesAnim::lastStepMs = tnc;
+        for (int step = 1; step <= 60; ++step) {
+            bool r = notesAnim::step(tnc + Ticks(step) * 16ULL);
+            if (notesAnim::expandT <= 0.002f) {
+                notesSettleRepainted = r;
+                break;
+            }
+        }
+
+        check(ioOk && drawerOpened && copyAndExpandOk && delOk && closedOk && notesSettleRepainted,
+              "Calendar multi-note storage, 1-click delete, copy, expand/collapse animations & final settle repaint verified");
+
+        calAnim::closeDay();
+        calAnim::copiedIdx = -1;
+        calAnim::copiedUntil = 0;
+        calAnim::lastCopiedText.clear();
+        agenda::month = savedMonth;
+        for (int i = 0; i < 32; ++i) agenda::notes[i] = savedNotes[i];
+    }
+
+    notesAnim::close();
+    notesAnim::copiedIdx = -1;
+    notesAnim::copiedUntil = 0;
+    notesAnim::lastCopiedText.clear();
+    p = savedPref;
+    agenda::firstTask = savedFirst;
+    motion.instant = savedInstant;
+    english.store(savedEng);
+    toastEnd = 0;
+}
+
+void dockSizeAndOverflowQa() {
+    auto savedPref = p;
+    auto savedOverflow = dockOverflow;
+    auto savedInstant = motion.instant;
+    auto savedEng = english.load();
+    auto savedPage = page;
+
+    // 1. Studio Dock page hit-targets, slider normalization, quick presets & non-overlapping geometry
+    p.language = 0;
+    english.store(false);
+    p.light = 0;
+    p.size[DOCK] = 100;
+    page = 3;
+    motion.instant = true;
+    motion.snapPage(3);
+    Buttons sb;
+    {
+        Surface s(DW, DH);
+        C c(s.bitmap.get(), 1.f, &sb, ink, STUDIO);
+        studioDraw(c);
+    }
+    auto findHit = [&](int id) -> const Hit * {
+        for (const auto &h : sb.hits)
+            if (h.id == id) return &h;
+        return nullptr;
+    };
+    const Hit *hSlider = findHit(A_DOCK_SIZE);
+    const Hit *h85 = findHit(A_DOCK_SIZE_85);
+    const Hit *h100 = findHit(A_DOCK_SIZE_100);
+    const Hit *h120 = findHit(A_DOCK_SIZE_120);
+    const Hit *hAuto = findHit(A_AUTOHIDE);
+    const Hit *hFloat = findHit(A_FLOAT);
+    bool hitsOk = hSlider && h85 && h100 && h120 && hAuto && hFloat &&
+                  hSlider->y + hSlider->h < hAuto->y &&
+                  hFloat->y + hFloat->h <= float(DH - 16);
+
+    bool sliderOk = false;
+    if (hSlider) {
+        adjust(sb, A_DOCK_SIZE, hSlider->x + 4.f, false);
+        int lo = p.size[DOCK];
+        adjust(sb, A_DOCK_SIZE, hSlider->x + hSlider->w * 0.5f, false);
+        int mid = p.size[DOCK];
+        adjust(sb, A_DOCK_SIZE, hSlider->x + hSlider->w - 4.f, false);
+        int hi = p.size[DOCK];
+        useAction(A_DOCK_SIZE_85, STUDIO);
+        int p85 = p.size[DOCK];
+        useAction(A_DOCK_SIZE_120, STUDIO);
+        int p120 = p.size[DOCK];
+        useAction(A_DOCK_SIZE_100, STUDIO);
+        int p100 = p.size[DOCK];
+        sliderOk = (lo == 70 && mid == 110 && hi == 150 && p85 == 85 && p120 == 120 && p100 == 100);
+    }
+
+    // 2. Scaling Dock from 70% -> 100% -> 135% cleanly recalculates overflow without exceeding screen width
+    vector<DockApp> dummyPins, dummyOpen, ov70, ov100, ov135;
+    for (int i = 0; i < 10; ++i) {
+        DockApp a;
+        a.key = L"p" + num(i);
+        a.name = L"Pin " + num(i);
+        a.pin = i;
+        dummyPins.push_back(std::move(a));
+    }
+    for (int i = 0; i < 20; ++i) {
+        DockApp a;
+        a.key = L"r" + num(i);
+        a.name = L"App " + num(i);
+        a.windows.push_back({HWND(INT_PTR(i + 1))});
+        dummyOpen.push_back(std::move(a));
+    }
+    auto l70 = makeDockLayout(dummyPins, dummyOpen, ov70, 1280.f / 0.70f, false);
+    auto l100 = makeDockLayout(dummyPins, dummyOpen, ov100, 1280.f / 1.00f, false);
+    auto l135 = makeDockLayout(dummyPins, dummyOpen, ov135, 1280.f / 1.35f, false);
+    bool scaleCapOk = l70.canvas() * 0.70f <= 1280.f && l100.canvas() * 1.00f <= 1280.f &&
+                      l135.canvas() * 1.35f <= 1280.f &&
+                      ov70.size() < ov100.size() && ov100.size() < ov135.size() &&
+                      l135.index(A_OVERFLOW) >= 0;
+    logTest("DockSize QA hits=%d slider=%d scale=%d ov=%zu/%zu/%zu",
+            int(hitsOk), int(sliderOk), int(scaleCapOk), ov70.size(), ov100.size(), ov135.size());
+    check(hitsOk && sliderOk && scaleCapOk,
+          "Dock size slider, presets (85/100/120%), non-overlapping Studio card and overflow scaling verified");
+
+    // 3. Custom Dock Overflow HUD: rich icons, dark/light visual PNGs, scroll, hitboxes, WDA_NONE, leak-free lifecycle
+    auto makeBadgeIcon = [](U c1, U c2, wchar_t ch) -> std::shared_ptr<DockIcon> {
+        auto di = std::make_shared<DockIcon>();
+        auto bmp = std::make_unique<Bitmap>(32, 32, PixelFormat32bppPARGB);
+        {
+            C ic(bmp.get(), 1.f, nullptr, 0, DOCK);
+            ic.fade(2.f, 2.f, 28.f, 28.f, 8.f, c1, c2, true);
+            ic.box(2.f, 2.f, 28.f, 28.f, 8.f, 0, 0x44ffffff, 1.f);
+            ic.tx(wstring(1, ch), 2.f, 2.f, 28.f, 28.f, 15.f, 0xffffffff, 2, 1);
+        }
+        di->img = std::move(bmp);
+        return di;
+    };
+    struct SampleRow { const wchar_t *name; int wins; bool fg; bool pinned; U c1; U c2; wchar_t glyph; };
+    const SampleRow samples[] = {
+        {L"Google Chrome", 3, true, true, 0xff2f80ed, 0xff1c4ec4, L'C'},
+        {L"Visual Studio Code", 2, false, true, 0xff0098ff, 0xff005fb8, L'V'},
+        {L"Discord", 1, false, false, 0xff6b78ff, 0xff4752c4, L'D'},
+        {L"Telegram Desktop", 1, false, false, 0xff34b7f1, 0xff1b88c9, L'T'},
+        {L"OBS Studio", 1, false, false, 0xff3b3e4a, 0xff181a22, L'O'},
+        {L"Spotify", 1, false, true, 0xff1ed760, 0xff129b42, L'S'},
+        {L"Steam", 2, false, false, 0xff2a475e, 0xff172736, L'G'},
+        {L"Blender 4.3", 1, false, false, 0xfff5792a, 0xffc44e0f, L'B'},
+        {L"Notion", 0, false, true, 0xff353740, 0xff1c1e24, L'N'},
+        {L"AIMP Player", 0, false, true, 0xffff9f2e, 0xffd96b00, L'A'},
+    };
+    vector<DockApp> ovItems;
+    for (int i = 0; i < int(std::size(samples)); ++i) {
+        DockApp a;
+        a.key = L"ov-" + num(i);
+        a.name = samples[i].name;
+        a.pin = samples[i].pinned ? i : -1;
+        for (int w = 0; w < samples[i].wins; ++w) a.windows.push_back({HWND(INT_PTR(100 + i * 10 + w))});
+        if (samples[i].fg && !a.windows.empty()) a.foreground = a.windows[0].handle;
+        a.icon = (i < int(pins.size()) && pins[i].icon && pins[i].icon->img)
+                     ? pins[i].icon
+                     : makeBadgeIcon(samples[i].c1, samples[i].c2, samples[i].glyph);
+        ovItems.push_back(std::move(a));
+    }
+
+    int ovW = DockOverflowMetrics::W;
+    int ovH = DockOverflowMetrics::height(int(ovItems.size()));
+    Buttons darkBtns, lightBtns;
+    // Render Dark RU (top scrolled, row 0 hovered so × close button shows)
+    p.language = 0; english.store(false); p.light = 0;
+    {
+        Surface shot(ovW + 32, ovH + 32);
+        {
+            C c(shot.bitmap.get(), 1.f, nullptr, ink, STUDIO);
+            c.day = false;
+            c.fade(0, 0, float(shot.w), float(shot.h), 0, 0xff101116, 0xff08090c, true);
+            Surface card(ovW, ovH);
+            { C g(card.bitmap.get(), 1.f, &darkBtns, 0, DOCK); paintDockOverflow(g, ovItems, 0, ovW, ovH, A_OV_APP + 0, 1.f); }
+            c.img(card.bitmap.get(), 16.f, 16.f, float(ovW), float(ovH), 1.f, false);
+        }
+        checkPng(shot.bitmap.get(), qa + L"RU-dark-DockOverflow.png");
+    }
+    // Render Light EN (scrolled +3 so pinned-only rows Notion/AIMP are visible too, row 1 hovered)
+    p.language = 1; english.store(true); p.light = 1;
+    {
+        Surface shot(ovW + 32, ovH + 32);
+        {
+            C c(shot.bitmap.get(), 1.f, nullptr, 0xffe6e9f0, STUDIO);
+            c.day = false;
+            c.fade(0, 0, float(shot.w), float(shot.h), 0, 0xffe5e8f0, 0xffd7dce6, true);
+            Surface card(ovW, ovH);
+            { C g(card.bitmap.get(), 1.f, &lightBtns, 0, DOCK); paintDockOverflow(g, ovItems, 3, ovW, ovH, A_OV_APP + 1, 1.f); }
+            c.img(card.bitmap.get(), 16.f, 16.f, float(ovW), float(ovH), 1.f, false);
+        }
+        checkPng(shot.bitmap.get(), qa + L"EN-light-DockOverflow.png");
+    }
+
+    auto hasHitIn = [](const Buttons &bt, int id) {
+        return std::any_of(bt.hits.begin(), bt.hits.end(), [id](const Hit &h) { return h.id == id; });
+    };
+    // Row 0..6 are all running in darkBtns; in lightBtns (scroll=3), rows 5 (Notion) & 6 (AIMP) are non-running pinned -> no close button!
+    bool ovHitsOk = hasHitIn(darkBtns, A_OV_APP + 0) && hasHitIn(darkBtns, A_OV_APP + 6) &&
+                    hasHitIn(darkBtns, A_OV_CLOSE + 0) && hasHitIn(darkBtns, A_OV_CLOSE + 6) &&
+                    hasHitIn(lightBtns, A_OV_APP + 5) && !hasHitIn(lightBtns, A_OV_CLOSE + 5) &&
+                    hasHitIn(lightBtns, A_OV_APP + 6) && !hasHitIn(lightBtns, A_OV_CLOSE + 6);
+
+    // Live DockOverflowWindow HWND lifecycle, scrolling, Escape dismiss, WDA_NONE (NVIDIA safe) & GDI/USER cleanup
+    p.language = 0; english.store(false); p.light = 0;
+    addClass(L"TetoDesk.DockOverflow.1", dockOverflowProc);
+    GuiCounts beforeOv;
+    dockOverflowMenu.show(ovItems, 1600, 980);
+    DWORD aff = 999;
+    bool wdaOk = dockOverflowMenu.hwnd && GetWindowDisplayAffinity(dockOverflowMenu.hwnd, &aff) && aff == WDA_NONE;
+    bool openOk = dockOverflowMenu.visible && dockOverflowMenu.items.size() == ovItems.size();
+    dockOverflowMenu.scrollBy(2);
+    bool scrollDownOk = dockOverflowMenu.scroll == 2;
+    dockOverflowMenu.scrollBy(99);
+    bool scrollClampHi = dockOverflowMenu.scroll == int(ovItems.size()) - DockOverflowMetrics::MAX_VISIBLE;
+    dockOverflowMenu.scrollBy(-99);
+    bool scrollClampLo = dockOverflowMenu.scroll == 0;
+    SendMessageW(dockOverflowMenu.hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+    bool escHid = !dockOverflowMenu.visible && dockOverflowMenu.items.empty() && !dockOverflowMenu.surf.bitmap;
+    dockOverflowMenu.show(ovItems, 1600, 980);
+    dockOverflowMenu.sync({});
+    bool syncEmptyHid = !dockOverflowMenu.visible;
+    dockOverflowMenu.destroy();
+    GuiCounts afterOv;
+    bool cleanOv = !dockOverflowMenu.hwnd && beforeOv.same(afterOv);
+    logTest("DockOverflow lifecycle GDI %lu -> %lu USER %lu -> %lu wda=%lu",
+            beforeOv.gdi, afterOv.gdi, beforeOv.user, afterOv.user, aff);
+    check(ovHitsOk && wdaOk && openOk && scrollDownOk && scrollClampHi && scrollClampLo &&
+              escHid && syncEmptyHid && cleanOv,
+          "Custom Dock Overflow HUD hit-targets, scroll, Escape/sync dismiss, WDA_NONE and zero handle leak verified");
+
+    // 4. HiDPI Win32 icon extraction (128px), sparse-frame normalization, zero-alpha recovery, crisp defaults & upgrade preservation
+    {
+        bool defCrisp = Pref{}.pixel == 0 && Pref{}.effect == 0;
+        // Verify upgrading from an older studio.ini preserves EVERY saved user preference intact (including effect=1, pixel=1, custom sizes/positions)
+        bool upgradePreserved = false;
+        {
+            auto oldP = p;
+            auto oldIni = ini;
+            bool oldTesting = testing;
+            wchar_t upPath[MAX_PATH]{};
+            DWORD sz = GetFullPathNameW((qa + L"upgrade-preserve-qa.ini").c_str(), MAX_PATH, upPath, nullptr);
+            BYTE bom[] = {0xff, 0xfe};
+            if (sz && sz < MAX_PATH && writeData(upPath, {bom, 2})) {
+                ini = upPath;
+                testing = false;
+                WritePrivateProfileStringW(L"Teto", L"cfgVer", L"24", upPath);
+                WritePrivateProfileStringW(L"Teto", L"sceneId", L"night-signal", upPath);
+                WritePrivateProfileStringW(L"Teto", L"effect", L"3", upPath);
+                WritePrivateProfileStringW(L"Teto", L"pixel", L"1", upPath);
+                WritePrivateProfileStringW(L"Teto", L"opacity", L"73", upPath);
+                WritePrivateProfileStringW(L"Teto", L"s10", L"115", upPath);
+                WritePrivateProfileStringW(L"Teto", L"x0", L"2345", upPath);
+                WritePrivateProfileStringW(L"Teto", L"y0", L"1234", upPath);
+                WritePrivateProfileStringW(L"Teto", L"widgets", L"511", upPath);
+                WritePrivateProfileStringW(L"Teto", L"light", L"1", upPath);
+                WritePrivateProfileStringW(L"Teto", L"city", L"Tokyo", upPath);
+                p = Pref{};
+                settings(false);
+                upgradePreserved = (p.bg == 2 && p.effect == 3 && p.pixel == 1 && p.opacity == 73 &&
+                                    p.size[DOCK] == 115 && p.px[CLOCK] == 2345 && p.py[CLOCK] == 1234 &&
+                                    p.widgets == 511 && p.light == 1 && p.city == L"Tokyo");
+                DeleteFileW(upPath);
+            }
+            testing = oldTesting;
+            ini = oldIni;
+            p = oldP;
+            english.store(p.language != 0);
+        }
+        wchar_t winDir[MAX_PATH]{};
+        GetWindowsDirectoryW(winDir, MAX_PATH);
+        wstring expExe = wstring(winDir) + L"\\explorer.exe";
+        auto expPic = taskbar::extractPeIcon(expExe, 128);
+        bool win32HiRes = expPic && expPic->GetWidth() == 128 && expPic->GetHeight() == 128;
+        bool ignoredAudioOk = wasapi_media::isIgnoredAudioExe(L"SignalRgb") &&
+                              !wasapi_media::isIgnoredAudioExe(L"AIMP");
+
+        // Sparse 32x32 icon centered inside a 128x128 jumbo frame must auto-crop without clipping
+        Surface sparse(128, 128);
+        for (int y = 48; y < 80; ++y)
+            for (int x = 48; x < 80; ++x) {
+                BYTE *px = sparse.data + (size_t(y) * 128 + x) * 4;
+                px[0] = 255; px[1] = 128; px[2] = 64; px[3] = 255;
+            }
+        auto cropped = taskbar::normalizeIconSurface(sparse);
+        bool croppedOk = cropped && cropped->GetWidth() >= 32 && cropped->GetWidth() <= 44 &&
+                         cropped->GetWidth() == cropped->GetHeight();
+
+        // Full-bleed 128x128 icon keeps full resolution & margins untouched
+        Surface full(128, 128);
+        for (int y = 12; y < 116; ++y)
+            for (int x = 12; x < 116; ++x) {
+                BYTE *px = full.data + (size_t(y) * 128 + x) * 4;
+                px[0] = 200; px[1] = 50; px[2] = 80; px[3] = 255;
+            }
+        auto kept = taskbar::normalizeIconSurface(full);
+        bool keptOk = kept && kept->GetWidth() == 128 && kept->GetHeight() == 128;
+
+        // Legacy 24-bit DIB with zero alpha and non-zero RGB gets alpha promoted to 255
+        Surface legacy(32, 32);
+        for (int y = 4; y < 28; ++y)
+            for (int x = 4; x < 28; ++x) {
+                BYTE *px = legacy.data + (size_t(y) * 32 + x) * 4;
+                px[0] = 10; px[1] = 200; px[2] = 40; px[3] = 0;
+            }
+        auto fixed = taskbar::normalizeIconSurface(legacy);
+        Color pxSample;
+        bool alphaFixed = fixed && fixed->GetPixel(16, 16, &pxSample) == Ok && pxSample.GetA() == 255;
+
+        logTest("HiDPI icon QA defCrisp=%d win32=%ux%u crop=%ux%u full=%ux%u alpha=%d",
+                int(defCrisp),
+                expPic ? expPic->GetWidth() : 0u, expPic ? expPic->GetHeight() : 0u,
+                cropped ? cropped->GetWidth() : 0u, cropped ? cropped->GetHeight() : 0u,
+                kept ? kept->GetWidth() : 0u, kept ? kept->GetHeight() : 0u, int(alphaFixed));
+        check(defCrisp && upgradePreserved && win32HiRes && croppedOk && keptOk && alphaFixed && ignoredAudioOk,
+              "HiDPI 128px Win32 icon extraction, sparse jumbo crop, zero-alpha recovery, clean defaults (pixel=0, effect=0) and full upgrade preservation verified");
+    }
+
+    dockOverflow = std::move(savedOverflow);
+    p = savedPref;
+    motion.instant = savedInstant;
+    english.store(savedEng);
+    page = savedPage;
+}
+
 int offlineTests() {
     CreateDirectoryW(qa.c_str(),nullptr);
     logfp=_wfopen((qa+L"offline.txt").c_str(),L"w");
     if (!logfp) return 1;
     dimensions();
+    {
+        auto checkRate = [](int source, int cap) {
+            MediaCadence cadence;
+            int sent = 0;
+            for (int i = 0; i < 10 * source; ++i) {
+                LONGLONG pts = (10000000LL * i) / source;
+                if (cadence.accept(pts, cap)) ++sent;
+            }
+            logTest("Media cadence %d -> %d: %d frames in 10 s", source, cap, sent);
+            check(sent == min(source, cap) * 10, "cadence preserves fractional ratios");
+        };
+        checkRate(120, 90);
+        checkRate(144, 120);
+        checkRate(100, 60);
+        checkRate(60, 30);
+        checkRate(25, 200);
+        MediaCadence cadence;
+        bool variable = cadence.accept(0, 30) && !cadence.accept(200000, 30) &&
+                        cadence.accept(400000, 30) && cadence.accept(700000, 30) &&
+                        cadence.accept(3500000, 30) && !cadence.accept(3500001, 30);
+        check(variable && cadence.accept(0, 30) && cadence.accept(1, 120),
+              "variable frame duration, gap, loop and rate switch");
+        check(!Pref{}.panelDiagnostics, "panel diagnostics disabled by default");
+    }
+    check(allowReplacement(false,false) && !allowReplacement(true,false) &&
+          !allowReplacement(false,true) && !allowReplacement(true,true),"yield taskbar to fullscreen and game-originated Start");
+    {
+        // Panel switching sequence: normal desktop/maximized Start keeps Dock; game -> Start yields to Explorer -> returns cleanly.
+        ShellYieldState ys;
+        bool normalOk = true;
+        Ticks t = 10000;
+        for (int cycle = 0; cycle < 10; ++cycle) {
+            bool y0 = ys.update(false, false, cycle % 2 == 0, false, t);
+            t += 200;
+            bool y1 = ys.update(false, true, false, false, t); // Start / Search on desktop or maximized app
+            t += 200;
+            bool y2 = ys.update(false, false, cycle % 2 == 0, false, t);
+            t += 200;
+            normalOk &= !y0 && !y1 && !y2 && allowReplacement(false, y1);
+        }
+        check(normalOk, "10 normal Start cycles on desktop/maximized app keep TetoDesk Dock active");
+
+        // Fullscreen game -> Win -> Start -> Search -> brief null focus gap -> Tray -> launch app -> normal Start later.
+        ys.reset();
+        t = 50000;
+        bool g0 = ys.update(true, false, false, false, t);            // In fullscreen game
+        t += 500;
+        bool g1 = ys.update(false, true, false, false, t);            // Press Win -> StartMenuExperienceHost
+        t += 300;
+        bool g2 = ys.update(false, false, false, true, t);            // 100ms null-HWND focus handoff
+        t += 100;
+        bool g3 = ys.update(false, true, false, false, t);            // SearchHost / Shell_TrayWnd
+        t += 400;
+        bool g4 = ys.update(false, false, false, false, t);           // Launched app takes focus
+        t += 200;
+        bool g5 = ys.update(false, true, false, false, t);            // Subsequent normal Start over launched app
+        check(!g0 && g1 && g2 && g3 && !g4 && !g5 &&
+                  !allowReplacement(true, g0) && !allowReplacement(false, g1) &&
+                  allowReplacement(false, g4) && allowReplacement(false, g5),
+              "fullscreen game Win->Start->Search yields to Explorer, app launch reclaims cleanly");
+
+        // Fullscreen game -> brief desktop transition within grace -> Start still yields to Explorer.
+        ys.reset();
+        t = 80000;
+        ys.update(true, false, false, false, t);
+        t += 300;
+        bool midDesk = ys.update(false, false, true, false, t);
+        t += 400;
+        bool lateStart = ys.update(false, true, false, false, t);
+        check(!midDesk && lateStart, "game->desktop->Start within grace yields to Explorer");
+
+        // Stale QUNS_RUNNING_D3D_FULL_SCREEN on focused desktop must NOT hide panels or freeze wallpaper.
+        check(!fullscreenForPanels(QUNS_RUNNING_D3D_FULL_SCREEN, true, false) &&
+                  !fullscreenForPanels(QUNS_RUNNING_D3D_FULL_SCREEN, true, true) &&
+                  fullscreenForPanels(QUNS_RUNNING_D3D_FULL_SCREEN, false, false) &&
+                  fullscreenForPanels(QUNS_PRESENTATION_MODE, true, false),
+              "stale D3D fullscreen QUNS clears on focused desktop while keeping active game & presentation rules");
+
+        // Multi-monitor bleed & window coverage classifier (Fortnite Alt+Tab / second monitor).
+        RECT scr{0, 0, 1920, 1080}, work{0, 0, 1920, 1040};
+        int dockTop = 1008;
+        RECT otherMonBleed{1914, -8, 3848, 1048}; // Maximized on monitor 2 bleeding 6px into monitor 1
+        auto cBleed = classifyWindowOnScreen(otherMonBleed, scr, work, dockTop, false, true, true, false, false, true);
+        RECT maxHere{-8, -8, 1928, 1048};
+        auto cMax = classifyWindowOnScreen(maxHere, scr, work, dockTop, true, true, true, false, true, true);
+        RECT smallLow{600, 500, 1300, 1050};
+        auto cLow = classifyWindowOnScreen(smallLow, scr, work, dockTop, true, false, true, false, true, true);
+        RECT gameBorderless{0, 0, 1920, 1080};
+        RECT drift{1, 0, 1919, 1079}, overscan{-8,-8,1928,1088};
+        check(classifyWindowOnScreen(drift,scr,work,dockTop,true,true,true,true,true,true).fullscreen &&
+              !matchesMonitorEdges(overscan,scr) &&
+              !classifyWindowOnScreen(scr,scr,work,dockTop,true,true,true,false,true,true).fullscreen,
+              "fullscreen browser with zoom style vs maximized window");
+        check(!classifyWindowOnScreen(scr,scr,work,dockTop,true,true,true,true,false,true).fullscreen &&
+              !classifyWindowOnScreen(scr,scr,work,dockTop,false,true,true,true,true,true).fullscreen,
+              "fullscreen browser on another monitor or inactive");
+        auto cGameAct = classifyWindowOnScreen(gameBorderless, scr, work, dockTop, true, false, false, false, true, false);
+        auto cGameBg = classifyWindowOnScreen(gameBorderless, scr, work, dockTop, false, false, false, false, true, false);
+        check(!cBleed.covered && !cBleed.dockOverlap && !cBleed.fullscreen &&
+                  cMax.covered && cMax.dockOverlap && !cMax.fullscreen &&
+                  !cLow.covered && cLow.dockOverlap &&
+                  cGameAct.fullscreen && !cGameBg.fullscreen,
+              "window coverage ignores second-monitor bleed and distinguishes active fullscreen vs normal/overlapping");
+    }
+    check(nextFps(60)==30 && nextFps(30)==15 && nextFps(15)==0 && nextFps(0)==200 && nextFps(200)==120 &&
+          nextFps(120)==90 && nextFps(90)==60,"FPS cycle");
+    {
+        HWND probe=CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,L"STATIC",L"",WS_POPUP,
+                                    0,0,10,10,nullptr,nullptr,inst,nullptr);
+        auto top=p.dockTop;
+        bool savedShell = shellOpen;
+        p.dockTop=1;
+        shellOpen=true;
+        repairDockOrder(probe,nullptr,false);
+        bool respectedShell = probe && !(GetWindowLongPtrW(probe,GWL_EXSTYLE)&WS_EX_TOPMOST);
+        shellOpen=false;
+        repairDockOrder(probe,nullptr,false);
+        bool restoredTop = probe && (GetWindowLongPtrW(probe,GWL_EXSTYLE)&WS_EX_TOPMOST);
+        p.dockTop=0;
+        SetWindowPos(probe,HWND_NOTOPMOST,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
+        repairDockOrder(probe,nullptr,false);
+        bool respectedOff = probe && !(GetWindowLongPtrW(probe,GWL_EXSTYLE)&WS_EX_TOPMOST);
+        p.dockTop=1;
+        repairDockOrder(probe,nullptr,false);
+        check(respectedShell && restoredTop && respectedOff,"repairDockOrder recovers topmost and respects Start menu & dockTop=0");
+        shellOpen=savedShell;
+        DockApp app;
+        app.windows.push_back({probe,GetCurrentProcessId(),GetCurrentProcessId()});
+        dockCommand(app,DockVerb::Topmost,0);
+        check(!(GetWindowLongPtrW(probe,GWL_EXSTYLE)&WS_EX_TOPMOST),"unset always on top via dock");
+        dockCommand(app,DockVerb::Topmost,0);
+        check((GetWindowLongPtrW(probe,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0,"set always on top via dock");
+        if(probe)DestroyWindow(probe);
+        p.dockTop=top;
+        check(displays::targetFps(0,200)==200 && displays::targetFps(0,144)==144 &&
+              displays::targetFps(0,1)==60 && displays::targetFps(0,360)==240 &&
+              displays::targetFps(90,200)==90,"display rate and manual override");
+        fprintf(logfp,"display Hz %d\n",displays::active.refreshHz);
+        for(int hz:{90,120,200}) {
+            FrameClock clock;
+            auto begin=now();
+            bool ok=clock.start(hz);
+            for(int i=0;i<60 && ok;i++)
+                ok=WaitForSingleObject(clock.handle,250)==WAIT_OBJECT_0 && clock.arm();
+            auto elapsed=now()-begin;
+            clock.stop();
+            fprintf(logfp,"timer %d Hz 60 ticks %llu ms\n",hz,elapsed);
+            check(ok && !clock.period && elapsed>=59000/hz && elapsed<2500,"fast timer and cancel");
+        }
+    }
+    {
+        // Pump only window messages, like DefWindowProc during a title-bar drag.
+        auto savedWindow=mainWnd;
+        mainWnd=CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,inst,nullptr);
+        for(int hz:{75,200}){
+            int ticks=0;
+            bool ok=mainWnd && frameClock.start(hz);
+            nestedFrames.enter();
+            nestedFrames.enter();
+            nestedFrames.leave();
+            Ticks limit=now()+260;
+            while(ok && now()<limit){
+                MSG msg{};
+                if(PeekMessageW(&msg,mainWnd,wmNestedFrame,wmNestedFrame,PM_REMOVE)){
+                    ++ticks;
+                    ok=frameClock.arm();
+                } else MsgWaitForMultipleObjectsEx(0,nullptr,5,QS_POSTMESSAGE,MWMO_INPUTAVAILABLE);
+            }
+            nestedFrames.leave();
+            logTest("nested frame messages at %d Hz: %d in 260 ms",hz,ticks);
+            check(ok && ticks>=hz/10 && !nestedFrames.registration && !nestedFrames.depth &&
+                  WaitForSingleObject(frameClock.handle,250)==WAIT_OBJECT_0,
+                  "native move/menu loop keeps receiving frames and hands clock back");
+            frameClock.stop();
+        }
+        if(mainWnd)DestroyWindow(mainWnd);
+        mainWnd=savedWindow;
+        auto old=p;
+        bool lang=english.load(),hotkeyBefore=zenHotkey;
+        zenHotkey=true;
+        desktopMenu::Panel panel;
+        bool actions=true,bounds=true;
+        for(int k: {-1,int(FACE),int(ISLAND),int(CLOCK),int(WEATHER),int(DOCK),int(MUSIC),int(WALL)}){
+
+            panel.model.build(k);
+            panel.layout({-2,280},{-1024,0,0,500},1.5f);
+            bounds &= panel.x>=-1024 && panel.y>=0 && panel.x+panel.buffer.w<=0 && panel.y+panel.buffer.h<=500;
+            bool hide=false,windowsMenu=false;
+            for(int j=0;j<int(panel.model.items.size());++j){
+                if(panel.model.items[j].id==desktopMenu::windowsCommand)windowsMenu=true;
+                auto &a=panel.model.items[j];
+                actions &= panel.model.hit(23,a.top+10)==j;
+                if(a.id==A_WIDGET+k && k>=0 && k<COUNT)hide=true;
+                panel.select(j);
+                bounds &= a.top>=panel.scroll && a.top+a.height<=panel.scroll+panel.view;
+            }
+            actions &= windowsMenu==(k==WALL) && hide==(k>=0 && k<COUNT) && panel.model.items.front().id==A_OPEN &&
+                       panel.model.items.back().id==A_EXIT;
+        }
+        check(actions,"custom menu command hit tests and widget-only hide action");
+        check(bounds,"custom menu DPI, negative monitor and keyboard scrolling");
+        for(int light:{0,1}) for(int en:{0,1}){
+            p.light=light;english.store(en!=0);
+            panel.model.build(FACE);panel.layout({0,0},{0,0,1920,1080},1.5f);
+            panel.hot=6;panel.render();
+            checkPng(panel.buffer.bitmap.get(),qa+wstring(en?L"EN-":L"RU-")+(light?L"light":L"dark")+L"-Menu.png");
+            panel.model.build(WALL);
+            panel.layout({0,0},{0,0,1920,1080},1.5f);
+            panel.hot=int(panel.model.items.size())-2;
+            panel.render();
+            checkPng(panel.buffer.bitmap.get(),qa+wstring(en?L"EN-":L"RU-")+(light?L"light":L"dark")+L"-Desktop.png");
+        }
+        {
+            auto &m=desktopMenu::menu;
+            addClass(desktopMenu::windowClass, desktopMenu::proc);
+            m.h=CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW,desktopMenu::windowClass,
+                                L"",WS_POPUP,0,0,1,1,nullptr,nullptr,inst,nullptr);
+            m.model.build(FACE);
+            m.layout({0,0},{0,0,1920,1080},1.f);
+            desktopMenuVisible=true;
+            SendMessageW(m.h,WM_KEYDOWN,VK_END,0);
+            bool end=m.h && m.hot==int(m.model.items.size())-1;
+            SendMessageW(m.h,WM_KEYDOWN,VK_DOWN,0);
+            bool wrap=m.hot==0;
+            SendMessageW(m.h,WM_KEYDOWN,VK_ESCAPE,0);
+            check(end && wrap && !desktopMenuVisible && !m.buffer.bitmap,"custom menu HWND navigation, Escape and surface release");
+            desktopMenuVisible=true;
+            SendMessageW(m.h,WM_ACTIVATE,WA_INACTIVE,0);
+            check(m.h && !desktopMenuVisible,"custom menu closes on deactivation");
+            m.destroy();
+        }
+        zenHotkey=hotkeyBefore;p=old;english.store(lang);
+    }
     motion.instant=true;
     paintCost();
     closeAndLayoutQa();
@@ -2623,6 +3915,111 @@ int offlineTests() {
         check(!particlesEnabled() && !paused && empty(),"independent overlay switch clears particles while playback runs");
         p.overlays=1;p.effect=0;
         check(!particlesEnabled(),"disabled effect never schedules a draw");
+
+        // Aurora ("Сияние") transparency & intensity regression across fx=4 and fx=5(mode=4) on bright & dark backgrounds.
+        {
+            const int aw = 320, ah = 180;
+            auto measureAlpha = [&](int fxMode, int visMode, int intensity, bool demoAudio,
+                                    double &meanAll, double &meanBottom, double &maxAlpha) {
+                Surface s(aw, ah);
+                p.overlays = 1;
+                p.effect = fxMode;
+                p.mode = visMode;
+                p.intensity = intensity;
+                paused = false;
+                {
+                    C c(s.bitmap.get(), 1.f, nullptr, 0, FX);
+                    ambient(c, fxMode, 0, 0, float(aw), float(ah), 4.2f, demoAudio);
+                }
+                double sumAll = 0, sumBot = 0;
+                int cntAll = aw * ah, cntBot = 0;
+                int mx = 0;
+                for (int y = 0; y < ah; ++y) {
+                    for (int x = 0; x < aw; ++x) {
+                        int a = s.data[4 * (size_t(y) * aw + x) + 3];
+                        sumAll += a;
+                        if (a > mx) mx = a;
+                        if (y >= ah * 3 / 4) { sumBot += a; ++cntBot; }
+                    }
+                }
+                meanAll = sumAll / cntAll;
+                meanBottom = cntBot ? sumBot / cntBot : 0;
+                maxAlpha = mx;
+            };
+
+            bool auroraOk = true;
+            for (int fxMode : {4, 5}) {
+                for (bool demoAudio : {true, false}) {
+                    double a5 = 0, b5 = 0, m5 = 0, a50 = 0, b50 = 0, m50 = 0, a100 = 0, b100 = 0, m100 = 0;
+                    measureAlpha(fxMode, 4, 5, demoAudio, a5, b5, m5);
+                    measureAlpha(fxMode, 4, 50, demoAudio, a50, b50, m50);
+                    measureAlpha(fxMode, 4, 100, demoAudio, a100, b100, m100);
+                    auroraOk &= (a5 > 0.3 && a5 < a50 && a50 < a100 && a100 > a5 * 2.5 &&
+                                 a100 < 95.0 && b100 < 14.0 && m100 < 235.0);
+                    logTest("Aurora overlay fx=%d demo=%d alpha mean=%.1f/%.1f/%.1f bot=%.1f max=%.0f",
+                            fxMode, int(demoAudio), a5, a50, a100, b100, m100);
+                }
+            }
+            // Standalone visual(..., overlay=false) keeps full opaque arctic night sky + mountains + lake.
+            Surface standalone(aw, ah);
+            p.intensity = 50;
+            {
+                C c(standalone.bitmap.get(), 1.f, nullptr, 0, SHOW);
+                visual(c, 4, 0, 0, float(aw), float(ah), 4.2f, true, false);
+            }
+            double standTop = 0, standBot = 0;
+            for (int y = 0; y < ah / 4; ++y)
+                for (int x = 0; x < aw; ++x) standTop += standalone.data[4 * (size_t(y) * aw + x) + 3];
+            for (int y = ah * 3 / 4; y < ah; ++y)
+                for (int x = 0; x < aw; ++x) standBot += standalone.data[4 * (size_t(y) * aw + x) + 3];
+            standTop /= (aw * (ah / 4));
+            standBot /= (aw * (ah - ah * 3 / 4));
+
+            // Composite Aurora overlay over bright white photo & dark background and verify background shines through + save QA strips!
+            auto renderStrip = [&](U bgTop, U bgBot, const wstring &outFile, double &lumaAt50) {
+                const int pw = 360, ph = 202;
+                Surface strip(pw * 3, ph);
+                int levels[3] = {5, 50, 100};
+                double midLuma = 0;
+                for (int idx = 0; idx < 3; ++idx) {
+                    p.overlays = 1; p.effect = 4; p.mode = 4; p.intensity = levels[idx]; paused = false;
+                    C c(strip.bitmap.get(), 1.f, nullptr, 1, FX);
+                    float ox = float(idx * pw);
+                    c.fade(ox, 0, float(pw), float(ph), 0, bgTop, bgBot, true);
+                    // High-contrast grid/landmarks to prove wallpaper detail stays crisp underneath Aurora.
+                    c.box(ox + 26, 26, 110, 46, 10, bgTop == 0xfff4f6fb ? 0xff222836 : 0xffeef2f8);
+                    c.box(ox + pw - 136, ph - 72, 110, 46, 10, 0xffe63b5a);
+                    ambient(c, 4, ox, 0, float(pw), float(ph), 4.2f, true);
+                    c.tx(fmt(L"Сияние %d%%", levels[idx]), ox + 12, ph - 26, 140, 20, 12.f,
+                         bgTop == 0xfff4f6fb ? 0xff161820 : 0xffffffff, 1);
+                }
+                for (int y = ph / 2; y < ph - 24; ++y) {
+                    for (int x = pw + 20; x < pw * 2 - 20; ++x) {
+                        BYTE *px = strip.data + 4 * (size_t(y) * (pw * 3) + x);
+                        midLuma += (0.114 * px[0] + 0.587 * px[1] + 0.299 * px[2]);
+                    }
+                }
+                lumaAt50 = midLuma / double((ph - 24 - ph / 2) * (pw - 40));
+                checkPng(strip.bitmap.get(), qa + outFile);
+            };
+            double brightLuma = 0, darkLuma = 0;
+            renderStrip(0xfff4f6fb, 0xffdde5f2, L"Aurora-bright-5-50-100.png", brightLuma);
+            renderStrip(0xff0b0f18, 0xff171d2c, L"Aurora-dark-5-50-100.png", darkLuma);
+            checkPng(standalone.bitmap.get(), qa + L"Aurora-standalone.png");
+
+            // Turning Aurora off / pausing clears reused FX surface to 0 bytes.
+            Surface reuse(aw, ah);
+            p.overlays = 1; p.effect = 4; p.intensity = 100; paused = false;
+            { C c(reuse.bitmap.get(), 1.f, nullptr, 0, FX); ambient(c, 4, 0, 0, float(aw), float(ah), 4.2f, true); }
+            p.effect = 0;
+            { C c(reuse.bitmap.get(), 1.f, nullptr, 0, FX); ambient(c, 0, 0, 0, float(aw), float(ah), 4.2f, true); }
+            bool cleanClear = std::all_of(reuse.data, reuse.data + aw * ah * 4, [](BYTE b) { return b == 0; });
+
+            logTest("Aurora standalone top=%.1f bot=%.1f brightLuma=%.1f darkLuma=%.1f cleanClear=%d",
+                    standTop, standBot, brightLuma, darkLuma, int(cleanClear));
+            check(auroraOk && standTop > 240.0 && standBot > 110.0 && brightLuma > 185.0 && darkLuma < 85.0 && cleanClear,
+                  "Aurora overlay is transparent & intensity-scaled in fx=4 and fx=5(mode=4), preserves bright/dark wallpaper and standalone scene");
+        }
         p=cfg;paused=savedPause;
         Pref tmp;tmp.tasks={L"1",L"2",L"3"};tmp.daily=6;tmp.done=7;tmp.taskDay=20261231;
         check(!agenda::newDay(tmp,20261231) && tmp.done==7 && agenda::newDay(tmp,20270101) && tmp.done==1,"only daily tasks reset");
@@ -2692,6 +4089,30 @@ int offlineTests() {
         check(deskOn()&&dockAbove()&&!dockAuto()&&!replaceBar()&&p.autohide&&p.hideTaskbar,"rescue keeps settings");
         recovery::rescue=false;p=cfg;
     }
+    {
+        HWND root=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,L"STATIC",L"",WS_POPUP,
+                                   -22000,-22000,400,240,nullptr,nullptr,inst,nullptr);
+        HWND list=CreateWindowExW(0,L"SysListView32",L"",WS_CHILD|WS_VISIBLE|LVS_LIST,
+                                   0,0,400,240,root,nullptr,inst,nullptr);
+        LVITEMW li{};
+        li.mask=LVIF_TEXT;
+        wchar_t label[]=L"TetoDesk";
+        li.pszText=label;
+        if(list)SendMessageW(list,LVM_INSERTITEMW,0,reinterpret_cast<LPARAM>(&li));
+        ShowWindow(root,SW_SHOWNOACTIVATE);
+        POINT onItem{16,8},blank{260,160};
+        ClientToScreen(list,&onItem);
+        ClientToScreen(list,&blank);
+        check(list && deskClick::blankList(list,blank) && !deskClick::blankList(list,onItem),
+              "desktop click accessibility distinguishes item and background");
+        deskClick::SurfaceIds ids{root,root,nullptr,nullptr};
+        check(ids.matches(list,list) && ids.matches(root,list) && !ids.matches(nullptr,list) &&
+              !ids.matches(GetDesktopWindow(),list),"desktop click rejects unrelated windows");
+        deskClick::Press press{root,{-1750,460}};
+        check(press.isClick(root,{-1749,459}) && !press.isClick(root,{-1400,600}) &&
+              !press.isClick(list,{-1750,460}),"desktop click preserves signed positions, cancels drags and stale hosts");
+        DestroyWindow(root);
+    }
     wheelInput::Targets zones;
     zones.dock={-1600,970,-300,1060};
     zones.bar={-300,35,-20,90};
@@ -2746,6 +4167,21 @@ int offlineTests() {
             inside &= t.x>=bounds.left && t.y>=bounds.top && t.x+t.w<=bounds.right && t.y+t.h<=bounds.bottom;
         }
         check(inside,"all tile bounds on left and raised display");
+        // Verify 21:9 ultrawide (2560x1080 @ 100% and 3440x1440 @ 125%) tile & Studio layout bounds.
+        bool ultraOk = true;
+        for (auto &uw : {displays::Screen{nullptr,{0,0,2560,1080},{0,0,2560,1040},L"uw2560",1.f,true,144},
+                         displays::Screen{nullptr,{0,0,3440,1440},{0,0,3440,1400},L"uw3440",1.25f,true,144}}) {
+            displays::active = uw; area = uw.work; sw = uw.rect.right; sh = uw.rect.bottom;
+            ds = min(max(uw.scale, sh / 1080.f) * p.scale * .01f, min(sw / 1110.f, sh / 650.f));
+            float stScale = displays::studioScale(uw);
+            ultraOk &= (stScale >= uw.scale - 0.01f && DW * stScale <= uw.work.right && DH * stScale <= uw.work.bottom);
+            for (int k = 0; k < NWIN; ++k) {
+                Tile t; place(k, t);
+                RECT bnd = k >= WALL ? uw.rect : uw.work;
+                ultraOk &= t.x >= bnd.left && t.y >= bnd.top && t.x + t.w <= bnd.right && t.y + t.h <= bnd.bottom;
+            }
+        }
+        check(ultraOk, "21:9 ultrawide (2560x1080 and 3440x1440) tile and Studio layout bounds");
         displays::active=oldScreen;area=oldArea;ds=oldDs;sw=oldW;sh=oldH;
     }
     {
@@ -2757,12 +4193,15 @@ int offlineTests() {
             ini=path;
             testing=false;
             p.light=p.language=1;
+            p.panelDiagnostics=1;
+            p.fps=0; // Auto display-Hz FPS must persist as 0 across restart.
             p.display=L"test-monitor";p.overlays=p.magnet=p.appMix=0;p.floating=1;p.tasks={L"QA"};p.daily=1;p.taskDay=20270102;
             settings(true);
             p=Pref{};
             settings(false);
             testing=true;
-            check(!p.overlays && !p.magnet && !p.appMix && p.floating && p.daily==1 && p.taskDay==20270102,"new preferences persist in isolated profile");
+            check(p.panelDiagnostics == 1, "panel diagnostics opt-in persists");
+            check(!p.overlays && !p.magnet && !p.appMix && p.floating && p.daily==1 && p.taskDay==20270102 && p.fps==0,"new preferences and Auto FPS persist in isolated profile");
             check(p.light && p.language && p.display==L"test-monitor" && wstring(pages[0])==L"My studio",
                   "round trip: light, language, display in QA prefs only");
             testing=false;
@@ -2838,6 +4277,76 @@ int offlineTests() {
     page=0;
     customWallpaperQa();
     wallpaperLibraryQa();
+    musicOverlayLayoutQa();
+    notesWidgetCopyExpandQa();
+    dockSizeAndOverflowQa();
+    {
+        constexpr int width=1343, height=101, stride=width+3;
+        vector<uint32_t> pixels(stride*height);
+        for (size_t i=0; i<pixels.size(); ++i) pixels[i]=U(i);
+        vector<uint8_t> out;
+        bool identical=true;
+        for (int direction : {1,-1}) for (int cap : {900,1280,1300,1440}) {
+            int w=0,h=0;
+            downsampleBgraOpaque(reinterpret_cast<const uint8_t*>(pixels.data()),direction*stride*4,
+                                 width,height,out,w,h,cap);
+            identical &= w==min(cap,width) && h>0 && out.size()==size_t(w)*h*4;
+            for (int y=0;y<h && identical;++y) {
+                int row=y*height/h;
+                if (direction<0) row=height-1-row;
+                for (int x=0;x<w;++x) {
+                    U expected=pixels[row*stride+x*width/w] | 0xff000000u;
+                    if (reinterpret_cast<const U*>(out.data())[y*w+x]!=expected) { identical=false; break; }
+                }
+            }
+        }
+        check(identical,"preview pixels exact for padded, inverted, full-size and scaled input");
+    }
+    {
+        IdleGraphicsBudget idle;
+        check(!idle.due(true, 1) && !idle.due(true, 9999) && !idle.due(false, 10002) &&
+              !idle.due(true, 10100) && idle.due(true, 20100) && !idle.due(true, 30100) &&
+              !idle.due(false, 30200) && !idle.due(true, 30300) && idle.due(true, 40300),
+              "idle trim waits ten seconds, runs once and resets on activity");
+        IdleGraphicsBudget clockBudget;
+        bool deferred=true;
+        for (Ticks t=1;t<=10001;t+=1000) {
+            deferred &= !clockBudget.due(true,t,true);
+            if(t<10001) deferred &= !clockBudget.due(true,t+16,false);
+        }
+        check(deferred && clockBudget.due(true,10017,false) && !clockBudget.due(true,11017,false),
+              "periodic dock clock repaint defers idle trim without starving it");
+        Surface src(211,137), dst(903,531), reference(903,531);
+        for (int j=0; j<src.h; ++j)
+            for (int i=0; i<src.w; ++i)
+                reinterpret_cast<U*>(src.data)[j*src.w+i]=0xff000000u | (j<<16) | (i*j);
+        bool exact=true;
+        for (bool fade : {false,true}) {
+            float radius=fade?12.f:0.f, alpha=fade?.65f:1.f;
+            {
+                C c(reference.bitmap.get(),1,nullptr,ink);
+                exact &= studioRaster::draw<4096>(c,*src.bitmap,0,0,903,531,radius,.5f,.5f,alpha);
+            }
+            studioRaster::release();
+            {
+                C c(dst.bitmap.get(),1,nullptr,ink);
+                exact &= studioRaster::draw(c,*src.bitmap,0,0,903,531,radius,.5f,.5f,alpha);
+            }
+            if (memcmp(reference.data,dst.data,size_t(dst.w)*dst.h*4)!=0) {
+                for (int i=0;i<dst.w*dst.h;i++) {
+                    if (memcmp(reference.data+4*i,dst.data+4*i,4)!=0) {
+                        logTest("Studio pixel mismatch at %d,%d fade=%d",i%dst.w,i/dst.w,int(fade));
+                        break;
+                    }
+                }
+                exact=false;
+            }
+        }
+        // TransformPoints includes device rounding (e.g. 903 logical -> 904 device pixels).
+        check(exact, "Studio bands match full-frame pixels for opaque and translucent photos");
+        check(!studioRaster::mapX.empty() && studioRaster::buffer.capacity()<=studioRaster::mapX.size()*64,
+              "Studio scratch is bounded by 64 device rows");
+    }
     mainBuf.reset(48,48);
     releaseStudioSurfaces();
     bool inactiveReleased=!mainBuf.bitmap;
@@ -2860,7 +4369,7 @@ int offlineTests() {
         check(deferred && done,"defer cleanup until reader exits, then release");
         CloseHandle(hold);
     }
-    {
+    if (videoRuntime.ensure()) {
         bool ok=true;
         for(int i:{0,1,2,3,4,5,0}) {
             wstring wanted=videoMgr.resolveSlotPath(i);
@@ -2892,7 +4401,41 @@ int offlineTests() {
         bool released=!v.uiPreviewBmp && !v.uiPreviewData.capacity() && !v.previewPx.capacity();
         LeaveCriticalSection(&v.frameLock);
         check(released,"hidden preview returns pixel storage without closing player");
+        // Verify maxFps pacing throttles published frame rate without stalling playback.
+        v.setPaused(false);
+        v.setMaxFps(15);
+        Sleep(100);
+        uint64_t pubStart = v.publishedFrames.load();
+        Ticks paceT0 = now();
+        Sleep(700);
+        uint64_t pubDelta = v.publishedFrames.load() - pubStart;
+        Ticks paceMs = max<Ticks>(1, now() - paceT0);
+        double pubFps = double(pubDelta) * 1000.0 / double(paceMs);
+        logTest("Video maxFps=15 pacing: published=%llu in %llu ms (%.1f fps, source=%d)",
+                (unsigned long long)pubDelta, paceMs, pubFps, v.sourceFps.load());
+        check(pubDelta >= 5 && pubFps <= 20.0, "Video maxFps caps published frame rate cleanly");
         v.close(INFINITE);
+        // 20 rapid wallpaper switches: verify zero GDI/USER growth and clean video teardown.
+        GuiCounts swBefore;
+        bool swOk = true;
+        for (int s = 0; s < 20; ++s) {
+            int slot = s % BUILTIN_BG;
+            wstring wp = videoMgr.resolveSlotPath(slot);
+            videoMgr.sync(false, 0, false, true, slot, false, false);
+            Ticks lim = now() + 2500;
+            while (now() < lim && !(v.isOpen() && v.path == wp && v.frameSeq.load() > 0)) {
+                videoMgr.sync(false, 0, false, true, slot, false, false);
+                Sleep(10);
+            }
+            swOk &= v.isOpen() && v.path == wp && v.frameSeq.load() > 0;
+        }
+        v.close(INFINITE);
+        GuiCounts swAfter;
+        logTest("20 wallpaper video switches GDI %lu -> %lu USER %lu -> %lu",
+                swBefore.gdi, swAfter.gdi, swBefore.user, swAfter.user);
+        check(swOk && swBefore.same(swAfter), "20 wallpaper switches hold GDI/USER steady with clean teardown");
+    } else {
+        logTest("SKIP Media Foundation runtime unavailable on this host");
     }
     pins.clear();
     RECT oldWork{0,0,1920,1040},expanded{0,0,1920,1080},smaller{0,0,1280,720};
@@ -2900,6 +4443,8 @@ int offlineTests() {
         && !canRestoreWorkArea(RECT{},expanded,expanded),"restore only matching work area geometry");
     POINT menu=systray::clampPopupPos(-1300,-740,300,400,RECT{-1280,-720,0,0},8);
     check(menu.x>=-1272 && menu.y>=-712 && menu.x+300<=-8 && menu.y+400<=-8,"negative monitor popup clamped");
+    check(updater::isNewerVersion(L"v2.4.1", L"2.4.1-rc2") &&
+          !updater::isNewerVersion(L"v2.4.0", L"2.4.1-rc2"), "RC accepts stable release without downgrade");
     check(updater::isNewerVersion(L"v2.4.0",L"2.4.0-preview") &&
           !updater::isNewerVersion(L"2.3.1",L"2.4.0-preview"),"stable update after preview");
     check(studioRaster::pack(studioRaster::split(0xa0987301u))==0xa0987301u &&

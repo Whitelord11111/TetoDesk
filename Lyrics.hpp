@@ -133,6 +133,42 @@ inline wstring trimLine(wstring s) {
     return s;
 }
 
+inline bool parseLrcTimestamp(const wstring &tag, double &secOut) {
+    size_t colon = tag.find(L':');
+    if (colon == wstring::npos || colon == 0 || colon > 4 || colon + 1 >= tag.size()) return false;
+    int mins = 0;
+    for (size_t i = 0; i < colon; ++i) {
+        if (tag[i] < L'0' || tag[i] > L'9') return false;
+        mins = mins * 10 + int(tag[i] - L'0');
+    }
+    size_t p = colon + 1;
+    int wholeSec = 0;
+    int wholeDigits = 0;
+    while (p < tag.size() && tag[p] >= L'0' && tag[p] <= L'9') {
+        if (++wholeDigits > 3) return false;
+        wholeSec = wholeSec * 10 + int(tag[p++] - L'0');
+    }
+    if (wholeDigits == 0) return false;
+    double frac = 0.0;
+    if (p < tag.size()) {
+        if (tag[p++] != L'.' || p >= tag.size()) return false;
+        double scale = 0.1;
+        int fracDigits = 0;
+        while (p < tag.size()) {
+            if (tag[p] < L'0' || tag[p] > L'9') return false;
+            if (++fracDigits <= 6) {
+                frac += double(tag[p] - L'0') * scale;
+                scale *= 0.1;
+            }
+            ++p;
+        }
+    }
+    double secs = double(wholeSec) + frac;
+    if (mins < 0 || secs < 0.0 || secs >= 120.0) return false;
+    secOut = double(mins) * 60.0 + secs;
+    return true;
+}
+
 inline vector<Line> parseLrc(const wstring &raw) {
     vector<Line> out;
     size_t i = 0;
@@ -149,14 +185,9 @@ inline vector<Line> parseLrc(const wstring &raw) {
             size_t close = row.find(L']', p + 1);
             if (close == wstring::npos) break;
             wstring tag = row.substr(p + 1, close - p - 1);
-            size_t colon = tag.find(L':');
-            if (colon != wstring::npos && colon > 0 && iswdigit(tag[0])) {
-                int mins = _wtoi(tag.substr(0, colon).c_str());
-                double secs = _wtof(tag.substr(colon + 1).c_str());
-                if (mins >= 0 && secs >= 0.0 && secs < 120.0) {
-                    stamps.push_back(double(mins) * 60.0 + secs);
-                }
-            }
+            double ts = 0.0;
+            if (!parseLrcTimestamp(tag, ts)) break;
+            stamps.push_back(ts);
             p = close + 1;
         }
         if (stamps.empty()) continue;
@@ -168,41 +199,130 @@ inline vector<Line> parseLrc(const wstring &raw) {
     return out;
 }
 
+inline bool extractJsonNumber(const string &json, const string &key, double &outVal) {
+    string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == string::npos) return false;
+    size_t p = json.find(':', pos + needle.size());
+    if (p == string::npos) return false;
+    ++p;
+    while (p < json.size() && (unsigned char)json[p] <= ' ') ++p;
+    if (p >= json.size() || json[p] < '0' || json[p] > '9') return false;
+    double val = 0.0;
+    while (p < json.size() && json[p] >= '0' && json[p] <= '9')
+        val = val * 10.0 + double(json[p++] - '0');
+    if (p < json.size() && json[p] == '.') {
+        ++p;
+        double scale = 0.1;
+        while (p < json.size() && json[p] >= '0' && json[p] <= '9') {
+            val += double(json[p++] - '0') * scale;
+            scale *= 0.1;
+        }
+    }
+    outVal = val;
+    return true;
+}
+
+inline bool extractBestSyncedFromSearch(const string &json, int targetDurSec, string &outSynced) {
+    outSynced.clear();
+    string firstValid;
+    string bestNear;
+    double bestDiff = 1e9;
+    bool inStr = false, esc = false;
+    int depth = 0;
+    size_t objStart = 0;
+    for (size_t i = 0; i < json.size(); ++i) {
+        char c = json[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') {
+            inStr = true;
+        } else if (c == '{') {
+            if (depth == 0) objStart = i;
+            ++depth;
+        } else if (c == '}' && depth > 0) {
+            --depth;
+            if (depth == 0) {
+                string obj = json.substr(objStart, i - objStart + 1);
+                string candSynced;
+                if (!extractFirstNonEmptyString(obj, "syncedLyrics", candSynced)) continue;
+                if (parseLrc(utf16(candSynced)).empty()) continue;
+                if (firstValid.empty()) firstValid = candSynced;
+                if (targetDurSec > 0) {
+                    double candDur = 0.0;
+                    if (extractJsonNumber(obj, "duration", candDur)) {
+                        double diff = fabs(candDur - double(targetDurSec));
+                        if (diff <= 4.0 && diff < bestDiff) {
+                            bestDiff = diff;
+                            bestNear = std::move(candSynced);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!bestNear.empty()) {
+        outSynced = std::move(bestNear);
+        return true;
+    }
+    if (!firstValid.empty()) {
+        outSynced = std::move(firstValid);
+        return true;
+    }
+    return false;
+}
+
 // ---------------- Live Lookup & WinHTTP Fetcher ----------------
 
-inline bool httpGetLrclib(const wstring &path, string &outBody, DWORD &outStatus) {
+inline bool httpGetLrclib(const wstring &path, string &outBody, DWORD &outStatus,
+                          const std::atomic<bool> *stopFlag = nullptr) {
     outBody.clear();
     outStatus = 0;
-    HINTERNET ses = WinHttpOpen(L"TetoDesk/2.2 (https://github.com/tetodesk)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!ses) return false;
-    WinHttpSetTimeouts(ses, 5000, 6000, 6000, 9000);
-    HINTERNET con = WinHttpConnect(ses, L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
-                        : nullptr;
+    auto cancelled = [&]() { return stopFlag && stopFlag->load(); };
+    struct HttpHandle {
+        HINTERNET value;
+        ~HttpHandle() { if (value) WinHttpCloseHandle(value); }
+    };
+    if (cancelled()) return false;
+    HttpHandle session{WinHttpOpen(L"TetoDesk/2.4.1 (https://github.com/Whitelord11111/TetoDesk)",
+                                   WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
+    if (!session.value || !WinHttpSetTimeouts(session.value, 2500, 3000, 3000, 4000)) return false;
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    if (!WinHttpSetOption(session.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect))) return false;
+    HttpHandle connection{WinHttpConnect(session.value, L"lrclib.net", INTERNET_DEFAULT_HTTPS_PORT, 0)};
+    if (!connection.value || cancelled()) return false;
+    HttpHandle request{WinHttpOpenRequest(connection.value, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                          WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
+    HINTERNET req = request.value;
+    if (!req || cancelled()) return false;
     bool ok = false;
-    if (req) {
-        if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-            WinHttpReceiveResponse(req, nullptr)) {
-            DWORD sz = sizeof(outStatus);
-            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &sz, WINHTTP_NO_HEADER_INDEX);
-            char buf[4096];
-            DWORD avail = 0;
-            while (!closing && WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
-                DWORD chunk = min<DWORD>(avail, sizeof(buf));
-                DWORD got = 0;
-                if (!WinHttpReadData(req, buf, chunk, &got) || got == 0) break;
-                outBody.append(buf, got);
-                if (outBody.size() > 512 * 1024) break;
+    if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && !cancelled() &&
+        WinHttpReceiveResponse(req, nullptr)) {
+        DWORD sz = sizeof(outStatus);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &outStatus, &sz, WINHTTP_NO_HEADER_INDEX);
+        bool readOk = true;
+        char buf[4096];
+        while (!cancelled()) {
+            DWORD got = 0;
+            if (!WinHttpReadData(req, buf, sizeof(buf), &got)) {
+                readOk = false;
+                break;
             }
-            ok = !closing && outStatus >= 200 && outStatus < 300;
+            if (got == 0) break;
+            outBody.append(buf, got);
+            if (outBody.size() > 512 * 1024) {
+                readOk = false;
+                break;
+            }
         }
-        WinHttpCloseHandle(req);
+        ok = readOk && !cancelled() && outStatus >= 200 && outStatus < 300;
     }
-    if (con) WinHttpCloseHandle(con);
-    WinHttpCloseHandle(ses);
     return ok;
 }
 
@@ -239,6 +359,10 @@ struct Engine {
     wstring lastDisplayedLine;
     Ticks lineChangedAt = 0;
 
+    static bool isDefinitiveHttpStatus(DWORD st) {
+        return (st >= 200 && st < 300) || st == 404;
+    }
+
     static DWORD WINAPI workerProc(LPVOID param) {
         auto *self = (Engine *)param;
         while (!self->stopFlag.load() && !closing) {
@@ -259,50 +383,69 @@ struct Engine {
 
             wstring cleanTitle = cleanTrackQuery(title);
             wstring cleanArtist = cleanTrackQuery(artist);
-            string body;
-            DWORD status = 0;
-            bool ok = false;
+            TrackLyrics res;
+            res.key = key;
+            bool transientError = false;
+            bool anyDefinitive = false;
 
-            // 1. Try exact lrclib.net/api/get first
+            // 1. Try exact lrclib.net/api/get first and actually parse non-empty syncedLyrics.
             if (!cleanArtist.empty()) {
                 wstring q = L"/api/get?artist_name=" + utf16(urlEncode(cleanArtist)) + L"&track_name=" +
                             utf16(urlEncode(cleanTitle));
                 if (dur > 10 && dur < 3600) q += L"&duration=" + num(dur);
-                ok = httpGetLrclib(q, body, status);
+                string body;
+                DWORD status = 0;
+                bool ok = httpGetLrclib(q, body, status, &self->stopFlag);
+                if (ok || (!self->stopFlag.load() && !closing && status == 404)) anyDefinitive = true;
+                else transientError = true;
+                if (ok && !body.empty()) {
+                    string synced;
+                    if (extractFirstNonEmptyString(body, "syncedLyrics", synced)) {
+                        auto lines = parseLrc(utf16(synced));
+                        if (!lines.empty()) {
+                            res.lines = std::move(lines);
+                            res.found = true;
+                            res.synced = true;
+                        }
+                    }
+                }
             }
-            // 2. Fallback to fuzzy /api/search if exact didn't hit
-            if ((!ok || body.find("\"syncedLyrics\"") == string::npos) && !self->stopFlag.load() && !closing) {
+
+            // 2. Fallback to fuzzy /api/search if exact lookup had no valid syncedLyrics.
+            if (!res.found && !self->stopFlag.load() && !closing) {
                 wstring qStr = cleanArtist.empty() ? cleanTitle : (cleanArtist + L" " + cleanTitle);
                 wstring sp = L"/api/search?q=" + utf16(urlEncode(qStr));
                 string sbody;
                 DWORD sst = 0;
-                if (httpGetLrclib(sp, sbody, sst) && !sbody.empty()) {
-                    body = std::move(sbody);
-                    ok = true;
+                bool sok = httpGetLrclib(sp, sbody, sst, &self->stopFlag);
+                if (sok || (!self->stopFlag.load() && !closing && sst == 404)) anyDefinitive = true;
+                else transientError = true;
+                if (sok && !sbody.empty()) {
+                    string synced;
+                    if (extractBestSyncedFromSearch(sbody, dur, synced)) {
+                        auto lines = parseLrc(utf16(synced));
+                        if (!lines.empty()) {
+                            res.lines = std::move(lines);
+                            res.found = true;
+                            res.synced = true;
+                        }
+                    }
                 }
             }
 
-            TrackLyrics res;
-            res.key = key;
-            if (ok && !body.empty()) {
-                string synced;
-                if (extractFirstNonEmptyString(body, "syncedLyrics", synced)) {
-                    res.lines = parseLrc(utf16(synced));
-                    res.found = !res.lines.empty();
-                    res.synced = res.found;
-                }
-            }
-
+            bool canCache = res.found || (anyDefinitive && !transientError && !self->stopFlag.load() && !closing);
             {
                 std::lock_guard<std::mutex> lk(self->mtx);
-                if (self->cache.size() >= 40) self->cache.clear();
-                self->cache[key] = res;
+                if (canCache) {
+                    if (self->cache.size() >= 40) self->cache.clear();
+                    self->cache[key] = res;
+                }
                 if (self->lastRequestedKey == key) {
                     self->current = std::move(res);
                     self->lastDisplayedLine.clear();
                 }
             }
-            if (mainWnd && !closing) PostMessageW(mainWnd, wmLyrics, 0, 0);
+            if (mainWnd && !closing && !self->stopFlag.load()) PostMessageW(mainWnd, wmLyrics, 0, 0);
         }
         return 0;
     }
@@ -318,7 +461,7 @@ struct Engine {
         stopFlag.store(true);
         if (wake) SetEvent(wake);
         if (thread) {
-            WaitForSingleObject(thread, 1500);
+            WaitForSingleObject(thread, INFINITE);
             CloseHandle(thread);
             thread = nullptr;
         }
